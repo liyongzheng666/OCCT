@@ -79,6 +79,9 @@
 #include <TopoDS_Vertex.hxx>
 #include <TopOpeBRepDS_InterferenceIterator.hxx>
 #include <TopOpeBRepDS_SolidSurfaceInterference.hxx>
+#include <TopOpeBRepDS_Surface.hxx>
+#include <cstdlib>
+#include <string>
 
 #ifdef OCCT_DEBUG
 extern bool   ChFi3d_GetcontextFORCEBLEND();
@@ -3353,8 +3356,8 @@ void ChFi3d_FilDS(const int                         SolidIndex,
 //=======================================================================
 void ChFi3d_StripeEdgeInter(const occ::handle<ChFiDS_Stripe>& theStripe1,
                             const occ::handle<ChFiDS_Stripe>& theStripe2,
-                            TopOpeBRepDS_DataStructure& /*DStr*/,
-                            const double tol2d)
+                            TopOpeBRepDS_DataStructure&       DStr,
+                            const double                      tol2d)
 {
   // Do not check the stripeshaving common corner points
   for (int iSur1 = 1; iSur1 <= 2; iSur1++)
@@ -3437,6 +3440,17 @@ void ChFi3d_StripeEdgeInter(const occ::handle<ChFiDS_Stripe>& theStripe1,
       anIntersector.Perform(aPCurve1, aPCurve2, tol2d, Precision::PConfusion());
       if (anIntersector.NbSegments() > 0 || anIntersector.NbPoints() > 0)
       {
+        if (const char* aOutDir = std::getenv("OCCT_DEBUG_SSI_OUT"))
+        {
+          occ::handle<Geom_Surface> S1 = DStr.Surface(aDat1->Surf()).Surface();
+          occ::handle<Geom_Surface> S2 = DStr.Surface(aDat2->Surf()).Surface();
+          TopoDS_Face               F1, F2;
+          BRep_Builder              aB;
+          aB.MakeFace(F1, S1, Precision::Confusion());
+          aB.MakeFace(F2, S2, Precision::Confusion());
+          BRepTools::Write(F1, (std::string(aOutDir) + "/blend1.brep").c_str());
+          BRepTools::Write(F2, (std::string(aOutDir) + "/blend2.brep").c_str());
+        }
         throw StdFail_NotDone("StripeEdgeInter : fillets have too big radiuses");
       }
     }
