@@ -21,10 +21,19 @@
 #include <ElCLib.hxx>
 #include <ElSLib.hxx>
 #include <Extrema_ExtPC.hxx>
+#include <Extrema_ExtPS.hxx>
 #include <Geom2d_Curve.hxx>
+#include <GeomAdaptor_Curve.hxx>
+#include <GeomAdaptor_Surface.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <Geom_Line.hxx>
+#include <Geom_RectangularTrimmedSurface.hxx>
+#include <Geom_Surface.hxx>
 #include <IntAna_IntConicQuad.hxx>
 #include <IntAna_QuadQuadGeo.hxx>
 #include <IntAna_Quadric.hxx>
+#include <IntCurveSurface_HInter.hxx>
+#include <IntCurveSurface_IntersectionPoint.hxx>
 #include <NCollection_Map.hxx>
 #include <Precision.hxx>
 #include <TopExp.hxx>
@@ -43,6 +52,476 @@ namespace
 {
 constexpr double THE_STEP_SIN_THRESHOLD    = 0.25881904510252074; // sin(15 deg)
 constexpr double THE_GRAZING_SIN_THRESHOLD = 0.08715574274765817; // sin(5 deg)
+
+//! V2-5: Returns true if the surface type is supported for curved end-wall processing.
+bool isSupportedCurvedSurface(const GeomAbs_SurfaceType theType)
+{
+  switch (theType)
+  {
+    case GeomAbs_Plane:
+    case GeomAbs_Cylinder:
+    case GeomAbs_Cone:
+    case GeomAbs_Sphere:
+    case GeomAbs_Torus:
+    case GeomAbs_SurfaceOfExtrusion:
+    case GeomAbs_SurfaceOfRevolution:
+    case GeomAbs_BSplineSurface:
+    case GeomAbs_BezierSurface:
+      return true;
+    default:
+      return false;
+  }
+}
+
+//! V2-5: Extracts the unbounded underlying Geom_Surface of a face (unwrapping RectangularTrimmedSurface).
+occ::handle<Geom_Surface> unwrapBaseSurface(const TopoDS_Face& theFace)
+{
+  TopLoc_Location           aLoc;
+  occ::handle<Geom_Surface> aS = BRep_Tool::Surface(theFace, aLoc);
+  if (aS.IsNull())
+  {
+    return aS;
+  }
+  occ::handle<Geom_RectangularTrimmedSurface> aTrim =
+    occ::down_cast<Geom_RectangularTrimmedSurface>(aS);
+  if (!aTrim.IsNull())
+  {
+    aS = aTrim->BasisSurface();
+  }
+  if (!aLoc.IsIdentity())
+  {
+    aS = occ::down_cast<Geom_Surface>(aS->Transformed(aLoc.Transformation()));
+  }
+  return aS;
+}
+
+//! V2-5: Evaluates exact unit surface normal on <theFace> at 3D point <thePt>.
+bool evalSurfaceNormalAt(const TopoDS_Face& theFace, const gp_Pnt& thePt, gp_Dir& theOutNorm)
+{
+  if (theFace.IsNull())
+  {
+    return false;
+  }
+  BRepAdaptor_Surface aBas(theFace, false);
+  if (aBas.GetType() == GeomAbs_Plane)
+  {
+    theOutNorm = aBas.Plane().Axis().Direction();
+    return true;
+  }
+  occ::handle<Geom_Surface> aSurf = unwrapBaseSurface(theFace);
+  if (aSurf.IsNull())
+  {
+    return false;
+  }
+  double aU1, aU2, aV1, aV2;
+  aSurf->Bounds(aU1, aU2, aV1, aV2);
+  double aFU1, aFU2, aFV1, aFV2;
+  BRepTools::UVBounds(theFace, aFU1, aFU2, aFV1, aFV2);
+  const double aUMarg = std::max(1.0, 2.0 * (aFU2 - aFU1));
+  const double aVMarg = std::max(1.0, 2.0 * (aFV2 - aFV1));
+  if (Precision::IsInfinite(aU1))
+    aU1 = aFU1 - aUMarg;
+  if (Precision::IsInfinite(aU2))
+    aU2 = aFU2 + aUMarg;
+  if (Precision::IsInfinite(aV1))
+    aV1 = aFV1 - aVMarg;
+  if (Precision::IsInfinite(aV2))
+    aV2 = aFV2 + aVMarg;
+
+  GeomAdaptor_Surface aGas(aSurf, aU1, aU2, aV1, aV2);
+  Extrema_ExtPS       aExt(thePt, aGas, Precision::PConfusion(), Precision::PConfusion());
+  if (!aExt.IsDone() || aExt.NbExt() < 1)
+  {
+    return false;
+  }
+  int    aBest  = 1;
+  double aMinSq = aExt.SquareDistance(1);
+  for (int i = 2; i <= aExt.NbExt(); ++i)
+  {
+    if (aExt.SquareDistance(i) < aMinSq)
+    {
+      aMinSq = aExt.SquareDistance(i);
+      aBest  = i;
+    }
+  }
+  double aU = 0.0, aV = 0.0;
+  aExt.Point(aBest).Parameter(aU, aV);
+  gp_Pnt aP;
+  gp_Vec aD1U, aD1V;
+  aSurf->D1(aU, aV, aP, aD1U, aD1V);
+  const gp_Vec aN = aD1U.Crossed(aD1V);
+  if (aN.SquareMagnitude() <= Precision::SquareConfusion())
+  {
+    return false;
+  }
+  theOutNorm = gp_Dir(aN);
+  return true;
+}
+
+//! V2-5: Evaluates exact u(d) along a strictly d-monotone edge via 50-step bisection.
+bool evalCurveUAtD(const TopoDS_Edge& theEdge,
+                   const gp_Pnt&      thePv,
+                   const gp_Dir&      theAxis,
+                   const gp_Dir&      theVt,
+                   const double       theD,
+                   double&            theOutU,
+                   gp_Pnt&            theOutP,
+                   double*            theOutParam = nullptr)
+{
+  BRepAdaptor_Curve aBC(theEdge);
+  const double      aT0 = aBC.FirstParameter();
+  const double      aT1 = aBC.LastParameter();
+  const gp_Pnt      aP0 = aBC.Value(aT0);
+  const gp_Pnt      aP1 = aBC.Value(aT1);
+  const double      aD0 = gp_Vec(thePv, aP0).Dot(gp_Vec(theVt));
+  const double      aD1 = gp_Vec(thePv, aP1).Dot(gp_Vec(theVt));
+  double            aLo = (aD0 <= aD1) ? aT0 : aT1;
+  double            aHi = (aD0 <= aD1) ? aT1 : aT0;
+  const double      aDLo = std::min(aD0, aD1);
+  const double      aDHi = std::max(aD0, aD1);
+  if (theD <= aDLo)
+  {
+    theOutP = aBC.Value(aLo);
+    theOutU = gp_Vec(thePv, theOutP).Dot(gp_Vec(theAxis));
+    if (theOutParam != nullptr)
+    {
+      *theOutParam = aLo;
+    }
+    return true;
+  }
+  if (theD >= aDHi)
+  {
+    theOutP = aBC.Value(aHi);
+    theOutU = gp_Vec(thePv, theOutP).Dot(gp_Vec(theAxis));
+    if (theOutParam != nullptr)
+    {
+      *theOutParam = aHi;
+    }
+    return true;
+  }
+  double aMid = 0.5 * (aLo + aHi);
+  for (int it = 0; it < 50; ++it)
+  {
+    aMid            = 0.5 * (aLo + aHi);
+    const gp_Pnt aP = aBC.Value(aMid);
+    const double aD = gp_Vec(thePv, aP).Dot(gp_Vec(theVt));
+    if (aD < theD)
+    {
+      aLo = aMid;
+    }
+    else
+    {
+      aHi = aMid;
+    }
+  }
+  theOutP = aBC.Value(aMid);
+  theOutU = gp_Vec(thePv, theOutP).Dot(gp_Vec(theAxis));
+  if (theOutParam != nullptr)
+  {
+    *theOutParam = aMid;
+  }
+  return true;
+}
+
+//! V2-5: Intersects a 3D line with a planar or curved face's underlying surface,
+//! returning the closest hit to <theRefPt> (aligned to <theFace>'s UV chart) and verifying non-grazing.
+bool intersectLineWithFaceSurface(const gp_Lin&      theLin,
+                                  const TopoDS_Face& theFace,
+                                  const gp_Pnt&      theRefPt,
+                                  const double       theHintPar,
+                                  const double       theSpan,
+                                  gp_Pnt&            theOutPt,
+                                  double&            theOutPar,
+                                  double&            theOutU,
+                                  double&            theOutV,
+                                  gp_Dir&            theOutNorm)
+{
+  if (theFace.IsNull())
+  {
+    return false;
+  }
+  BRepAdaptor_Surface aBas(theFace, false);
+  if (aBas.GetType() == GeomAbs_Plane)
+  {
+    const gp_Pln aPl = aBas.Plane();
+    const gp_Dir aN  = aPl.Axis().Direction();
+    if (std::abs(aN.Dot(theLin.Direction())) <= THE_GRAZING_SIN_THRESHOLD)
+    {
+      return false;
+    }
+    IntAna_IntConicQuad aInt(theLin, aPl, Precision::Angular(), Precision::Confusion());
+    if (!aInt.IsDone() || aInt.IsParallel() || aInt.NbPoints() < 1)
+    {
+      return false;
+    }
+    theOutPt   = aInt.Point(1);
+    theOutPar  = aInt.ParamOnConic(1);
+    theOutNorm = aN;
+    ElSLib::PlaneParameters(aPl.Position(), theOutPt, theOutU, theOutV);
+    return true;
+  }
+
+  occ::handle<Geom_Surface> aSurf = unwrapBaseSurface(theFace);
+  if (aSurf.IsNull())
+  {
+    return false;
+  }
+
+  double aU1, aU2, aV1, aV2;
+  aSurf->Bounds(aU1, aU2, aV1, aV2);
+  double aFU1, aFU2, aFV1, aFV2;
+  BRepTools::UVBounds(theFace, aFU1, aFU2, aFV1, aFV2);
+  const double aSpanS = std::max(theSpan, 50.0);
+  if (Precision::IsInfinite(aU1))
+    aU1 = aFU1 - 4.0 * aSpanS;
+  if (Precision::IsInfinite(aU2))
+    aU2 = aFU2 + 4.0 * aSpanS;
+  if (Precision::IsInfinite(aV1))
+    aV1 = aFV1 - 4.0 * aSpanS;
+  if (Precision::IsInfinite(aV2))
+    aV2 = aFV2 + 4.0 * aSpanS;
+
+  occ::handle<GeomAdaptor_Curve> aHCurv =
+    new GeomAdaptor_Curve(new Geom_Line(theLin), theHintPar - 2.0 * aSpanS, theHintPar + 2.0 * aSpanS);
+  occ::handle<GeomAdaptor_Surface> aHSurf = new GeomAdaptor_Surface(aSurf, aU1, aU2, aV1, aV2);
+  IntCurveSurface_HInter           aInter;
+  aInter.Perform(aHCurv, aHSurf);
+  if (!aInter.IsDone() || aInter.NbPoints() < 1)
+  {
+    return false;
+  }
+
+  bool   aFound    = false;
+  double aBestDist = RealLast();
+  for (int i = 1; i <= aInter.NbPoints(); ++i)
+  {
+    const IntCurveSurface_IntersectionPoint& aIP = aInter.Point(i);
+    const gp_Pnt                             aP  = aIP.Pnt();
+    const double                             aW  = aIP.W();
+    double                                   aU  = aIP.U();
+    double                                   aV  = aIP.V();
+    gp_Pnt                                   aPs;
+    gp_Vec                                   aD1U, aD1V;
+    aSurf->D1(aU, aV, aPs, aD1U, aD1V);
+    const gp_Vec aN = aD1U.Crossed(aD1V);
+    if (aN.SquareMagnitude() <= Precision::SquareConfusion())
+    {
+      continue;
+    }
+    const gp_Dir aDirN(aN);
+    if (std::abs(aDirN.Dot(theLin.Direction())) <= THE_GRAZING_SIN_THRESHOLD)
+    {
+      continue;
+    }
+    const double aD = aP.SquareDistance(theRefPt);
+    if (aD < aBestDist)
+    {
+      aBestDist = aD;
+      aFound    = true;
+      theOutPt  = aP;
+      theOutPar = aW;
+      // Align periodic UV to theFace's chart
+      if (aSurf->IsUPeriodic())
+      {
+        const double aPer  = aSurf->UPeriod();
+        const double aUMid = 0.5 * (aFU1 + aFU2);
+        aU += std::round((aUMid - aU) / aPer) * aPer;
+      }
+      if (aSurf->IsVPeriodic())
+      {
+        const double aPer  = aSurf->VPeriod();
+        const double aVMid = 0.5 * (aFV1 + aFV2);
+        aV += std::round((aVMid - aV) / aPer) * aPer;
+      }
+      theOutU    = aU;
+      theOutV    = aV;
+      theOutNorm = aDirN;
+    }
+  }
+  return aFound;
+}
+
+//! V2-5: Intersects a linear or curved internal crease edge <theESplit> with the fillet cylinder
+//! starting from <theVk> in the forward (+N_front) direction, returning best cylinder angle u_cyl.
+bool intersectCreaseEdgeWithCyl(const TopoDS_Edge&   theESplit,
+                                const TopoDS_Vertex& theVk,
+                                const gp_Dir&        theNFrontOut,
+                                const bool           theExpForward,
+                                const gp_Cylinder&   theFilCyl,
+                                const gp_Ax3&        theCylAx3,
+                                const double         theRadius,
+                                const double         theCylAng,
+                                const double         theSpanTol,
+                                double&              theOutBestU,
+                                bool&                theOutFoundPastEdge)
+{
+  theOutFoundPastEdge = false;
+  const gp_Pnt      aPVk = BRep_Tool::Pnt(theVk);
+  BRepAdaptor_Curve aBcSp(theESplit);
+
+  if (aBcSp.GetType() == GeomAbs_Line)
+  {
+    TopoDS_Vertex aVa, aVb;
+    TopExp::Vertices(theESplit, aVa, aVb);
+    const TopoDS_Vertex aVOther  = theVk.IsSame(aVa) ? aVb : aVa;
+    const gp_Pnt        aPOther  = BRep_Tool::Pnt(aVOther);
+    const gp_Vec        aVEdge(aPVk, aPOther);
+    const double        aEdgeLen = aVEdge.Magnitude();
+    if (aEdgeLen <= theSpanTol)
+    {
+      return false;
+    }
+    const double aDotFwd = aVEdge.Dot(gp_Vec(theNFrontOut));
+    if (theExpForward && aDotFwd <= 1.e-3)
+    {
+      return false;
+    }
+    if (!theExpForward && aDotFwd >= -1.e-3)
+    {
+      return false;
+    }
+    const gp_Dir        aDirRay = theExpForward ? gp_Dir(aVEdge) : gp_Dir(-aVEdge);
+    IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirRay), IntAna_Quadric(theFilCyl));
+    if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
+    {
+      return false;
+    }
+    bool   aFound = false;
+    double aBestT = RealLast();
+    for (int r = 1; r <= aIntSp.NbPoints(); ++r)
+    {
+      const double aT = aIntSp.ParamOnConic(r);
+      if (aT <= theSpanTol)
+      {
+        continue;
+      }
+      double aUc = 0.0, aVc = 0.0;
+      ElSLib::CylinderParameters(theCylAx3, theRadius, aIntSp.Point(r), aUc, aVc);
+      while (aUc < -M_PI)
+        aUc += 2.0 * M_PI;
+      while (aUc >= M_PI)
+        aUc -= 2.0 * M_PI;
+      if (aUc <= Precision::Angular() || aUc >= theCylAng - Precision::Angular())
+      {
+        continue;
+      }
+      if (theExpForward && aT >= aEdgeLen - theSpanTol)
+      {
+        theOutFoundPastEdge = true;
+        continue;
+      }
+      if (aT < aBestT)
+      {
+        aFound      = true;
+        aBestT      = aT;
+        theOutBestU = aUc;
+      }
+    }
+    return aFound;
+  }
+
+  // Curved crease: Circle / Ellipse / Parabola / Hyperbola / bounded concave BSplineCurve.
+  const GeomAbs_CurveType aCType = aBcSp.GetType();
+  const bool              aIsAnalytic =
+    (aCType == GeomAbs_Circle || aCType == GeomAbs_Ellipse || aCType == GeomAbs_Parabola
+     || aCType == GeomAbs_Hyperbola);
+  if (!aIsAnalytic && !theExpForward)
+  {
+    return false; // Cannot safely extrapolate arbitrary non-analytic convex crease
+  }
+
+  double                  aCf = 0.0, aCl = 0.0;
+  TopLoc_Location         aLoc;
+  occ::handle<Geom_Curve> aGeomC = BRep_Tool::Curve(theESplit, aLoc, aCf, aCl);
+  if (aGeomC.IsNull())
+  {
+    return false;
+  }
+  if (!aLoc.IsIdentity())
+  {
+    aGeomC = occ::down_cast<Geom_Curve>(aGeomC->Transformed(aLoc.Transformation()));
+  }
+  const double aParVk   = (aGeomC->Value(aCf).SquareDistance(aPVk) <= aGeomC->Value(aCl).SquareDistance(aPVk))
+                            ? aCf
+                            : aCl;
+  const double aEdgeSign = (std::abs(aParVk - aCf) < std::abs(aParVk - aCl)) ? 1.0 : -1.0;
+  gp_Pnt       aPtTmp;
+  gp_Vec       aTgAtVk;
+  aGeomC->D1(aParVk, aPtTmp, aTgAtVk);
+  if (aTgAtVk.SquareMagnitude() <= Precision::SquareConfusion())
+  {
+    return false;
+  }
+  const double aDotIntoEdge = (aEdgeSign * aTgAtVk).Dot(gp_Vec(theNFrontOut));
+  if (theExpForward && aDotIntoEdge <= 1.e-3)
+  {
+    return false;
+  }
+  if (!theExpForward && aDotIntoEdge >= -1.e-3)
+  {
+    return false;
+  }
+
+  // Direction of parameter travel going into +N_front:
+  const double aWalkSign = theExpForward ? aEdgeSign : -aEdgeSign;
+  double       aRangeF = aCf, aRangeL = aCl;
+  if (!theExpForward)
+  {
+    const double aStep = aGeomC->IsPeriodic() ? aGeomC->Period() : (4.0 * std::max(theRadius, aCl - aCf));
+    aRangeF            = (aWalkSign > 0.0) ? aParVk : (aParVk - aStep);
+    aRangeL            = (aWalkSign > 0.0) ? (aParVk + aStep) : aParVk;
+  }
+
+  occ::handle<GeomAdaptor_Curve>   aHC = new GeomAdaptor_Curve(aGeomC, aRangeF, aRangeL);
+  occ::handle<GeomAdaptor_Surface> aHS =
+    new GeomAdaptor_Surface(new Geom_CylindricalSurface(theFilCyl));
+  IntCurveSurface_HInter aInter;
+  aInter.Perform(aHC, aHS);
+  if (!aInter.IsDone() || aInter.NbPoints() < 1)
+  {
+    return false;
+  }
+
+  bool   aFound   = false;
+  double aBestDel = RealLast();
+  const double aEdgeParamSpan = std::abs(aCl - aCf);
+  for (int r = 1; r <= aInter.NbPoints(); ++r)
+  {
+    const double aW   = aInter.Point(r).W();
+    const double aDel = aWalkSign * (aW - aParVk);
+    if (aDel <= Precision::PConfusion())
+    {
+      continue;
+    }
+    const gp_Pnt aPr = aInter.Point(r).Pnt();
+    if (aPr.Distance(aPVk) <= theSpanTol)
+    {
+      continue;
+    }
+    double aUc = 0.0, aVc = 0.0;
+    ElSLib::CylinderParameters(theCylAx3, theRadius, aPr, aUc, aVc);
+    while (aUc < -M_PI)
+      aUc += 2.0 * M_PI;
+    while (aUc >= M_PI)
+      aUc -= 2.0 * M_PI;
+    if (aUc <= Precision::Angular() || aUc >= theCylAng - Precision::Angular())
+    {
+      continue;
+    }
+    if (theExpForward && aDel >= aEdgeParamSpan - Precision::PConfusion())
+    {
+      theOutFoundPastEdge = true;
+      continue;
+    }
+    if (aDel < aBestDel)
+    {
+      aFound      = true;
+      aBestDel    = aDel;
+      theOutBestU = aUc;
+    }
+  }
+  return aFound;
+}
 
 bool isExplicitEdge(const NCollection_List<TopoDS_Edge>& theList, const TopoDS_Edge& theEdge)
 {
@@ -305,11 +784,11 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
     const double aWalkSign =
       (aBC.Value(aEf).SquareDistance(aP0) <= aBC.Value(aEl).SquareDistance(aP0)) ? 1.0 : -1.0;
 
-    constexpr int aNbSamples = 9;
-    double        aDMin = RealLast(), aDMax = RealFirst();
-    double        aSegUMin = std::min(aU0, aU1), aSegUMax = std::max(aU0, aU1);
-    double        aMaxKappa = 0.0;
-    double        aMinSlopeD = RealLast();
+    const int aNbSamples = (aBC.GetType() == GeomAbs_Line) ? 9 : 17;
+    double    aDMin = RealLast(), aDMax = RealFirst();
+    double    aSegUMin = std::min(aU0, aU1), aSegUMax = std::max(aU0, aU1);
+    double    aMaxKappa  = 0.0;
+    double    aMinSlopeD = RealLast();
     for (int j = 0; j < aNbSamples; ++j)
     {
       const double aT = aEf + (aEl - aEf) * (static_cast<double>(j) / (aNbSamples - 1));
@@ -431,11 +910,30 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
     aSeg.IsLine           = (aBC.GetType() == GeomAbs_Line);
     aSeg.IsConvex         = aIsConvex;
     aSeg.IsHorizontalStep = aIsHorizStep;
+    aSeg.SegUMin          = aSegUMin;
+    aSeg.SegUMax          = aSegUMax;
     aSeg.IsPlanarAdj = (!aFOuter.IsNull() && BRepAdaptor_Surface(aFOuter, false).GetType() == GeomAbs_Plane);
     if (aSeg.IsPlanarAdj)
     {
       const gp_Pln aPlAdj  = BRepAdaptor_Surface(aFOuter, false).Plane();
       aSeg.IsPerpToSupport = (std::abs(aPlAdj.Axis().Direction().Dot(thePlSup.Axis().Direction())) <= 1.e-4);
+    }
+    else if (!aFOuter.IsNull())
+    {
+      // V2-5: Check whether curved AdjFace is extruded perpendicular to support face F_front.
+      bool aAllPerp = true;
+      for (int j = 0; j < 5; ++j)
+      {
+        const double aT = aEf + (aEl - aEf) * (static_cast<double>(j) / 4.0);
+        gp_Dir       aNLocal;
+        if (!evalSurfaceNormalAt(aFOuter, aBC.Value(aT), aNLocal)
+            || std::abs(aNLocal.Dot(thePlSup.Axis().Direction())) > 1.e-4)
+        {
+          aAllPerp = false;
+          break;
+        }
+      }
+      aSeg.IsPerpToSupport = aAllPerp;
     }
     if (!aChain.Segments.IsEmpty())
     {
@@ -478,7 +976,10 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
                                            const double                   theDContact,
                                            const double                   theSpineEndU,
                                            const bool                     theIsFirst,
-                                           const double                   theSpanTol)
+                                           const double                   theSpanTol,
+                                           const gp_Pnt&                  thePv,
+                                           const gp_Dir&                  theAxis,
+                                           const gp_Dir&                  theVt)
 {
   ChFi3d_EndBoundaryChain aOut;
   if (!theRaw.IsValid || theRaw.Segments.IsEmpty())
@@ -509,8 +1010,39 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
       }
       else
       {
-        const double aFrac  = (theDContact - aSeg.D0) / (aSeg.D1 - aSeg.D0);
-        const double aUCross = aSeg.U0 + aFrac * (aSeg.U1 - aSeg.U0);
+        double aUCross = aSeg.U1;
+        if (aSeg.IsLine)
+        {
+          const double aFrac = (theDContact - aSeg.D0) / (aSeg.D1 - aSeg.D0);
+          aUCross            = aSeg.U0 + aFrac * (aSeg.U1 - aSeg.U0);
+          aSeg.SegUMin       = std::min(aSeg.U0, aUCross);
+          aSeg.SegUMax       = std::max(aSeg.U0, aUCross);
+        }
+        else
+        {
+          // V2-5: Exact bisection on strictly d-monotone curved edge + sub-arc SegUMin/SegUMax.
+          gp_Pnt aPCross;
+          double aTCross = 0.0;
+          evalCurveUAtD(aSeg.Edge, thePv, theAxis, theVt, theDContact, aUCross, aPCross, &aTCross);
+          BRepAdaptor_Curve aBC(aSeg.Edge);
+          const gp_Pnt      aPStart = BRep_Tool::Pnt(aSeg.StartVtx);
+          const double      aTStart =
+            (aBC.Value(aBC.FirstParameter()).SquareDistance(aPStart)
+             <= aBC.Value(aBC.LastParameter()).SquareDistance(aPStart))
+              ? aBC.FirstParameter()
+              : aBC.LastParameter();
+          double aSubMin = std::min(aSeg.U0, aUCross);
+          double aSubMax = std::max(aSeg.U0, aUCross);
+          for (int s = 1; s < 16; ++s)
+          {
+            const double aTs = aTStart + (aTCross - aTStart) * (static_cast<double>(s) / 16.0);
+            const double aUs = gp_Vec(thePv, aBC.Value(aTs)).Dot(gp_Vec(theAxis));
+            aSubMin          = std::min(aSubMin, aUs);
+            aSubMax          = std::max(aSubMax, aUs);
+          }
+          aSeg.SegUMin = aSubMin;
+          aSeg.SegUMax = aSubMax;
+        }
         aSeg.U1             = aUCross;
         aSeg.D1             = theDContact;
         aOut.Segments.Append(aSeg);
@@ -548,14 +1080,15 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
   bool   aHasNegDu     = false;
   bool   aAnyConvex    = false;
   bool   aAnyConcave   = false;
+  bool   aAnyCurved    = false;
   aOut.IsSlanted       = false;
   aOut.IsCoplanarChain = true;
 
   for (int i = 1; i <= aOut.Segments.Length(); ++i)
   {
     const ChFi3d_EndBoundarySeg& aS = aOut.Segments.Value(i);
-    aUMin                           = std::min(aUMin, std::min(aS.U0, aS.U1));
-    aUMax                           = std::max(aUMax, std::max(aS.U0, aS.U1));
+    aUMin = std::min(aUMin, std::min(aS.SegUMin, std::min(aS.U0, aS.U1)));
+    aUMax = std::max(aUMax, std::max(aS.SegUMax, std::max(aS.U0, aS.U1)));
     if (aS.IsConvex)
     {
       aAnyConvex = true;
@@ -564,7 +1097,15 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
     {
       aAnyConcave = true;
     }
-    if (std::abs(aS.U0 - theSpineEndU) > theSpanTol || std::abs(aS.U1 - theSpineEndU) > theSpanTol)
+    if (!aS.IsLine || !aS.IsPlanarAdj)
+    {
+      aAnyCurved     = true;
+      aOut.IsSlanted = true;
+    }
+    if (std::abs(aS.SegUMin - theSpineEndU) > theSpanTol
+        || std::abs(aS.SegUMax - theSpineEndU) > theSpanTol
+        || std::abs(aS.U0 - theSpineEndU) > theSpanTol
+        || std::abs(aS.U1 - theSpineEndU) > theSpanTol)
     {
       aOut.IsSlanted = true;
     }
@@ -588,6 +1129,7 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
   aOut.IsMonotoneU       = !(aHasPosDu && aHasNegDu);
   aOut.HasConcaveSeg     = aAnyConcave;
   aOut.HasMixedConvexity = (aAnyConvex && aAnyConcave);
+  aOut.HasCurvedSeg      = aAnyCurved;
   aOut.FitsInWallBounds  = true;
   aOut.IsInwardTaper     = theIsFirst ? (aOut.UAtContact > theSpanTol)
                                       : (aOut.UAtContact < theSpineEndU - theSpanTol);
@@ -1345,6 +1887,27 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
           theOppU0 = aInt.ParamOnConic(1);
         }
       }
+      else if (!aSeg0.IsPlanarAdj && !aSeg0.IsPerpToSupport && !aSeg0.AdjFace.IsNull())
+      {
+        // V2-5: 3D curved end-wall (e.g. vertical cylinder curving in X-Y) intersecting opposite rail.
+        gp_Pnt aHitP;
+        double aHitPar = 0.0, aUs = 0.0, aVs = 0.0;
+        gp_Dir aHitN;
+        if (!intersectLineWithFaceSurface(gp_Lin(aPOpp0, aAxis),
+                                          aSeg0.AdjFace,
+                                          aPOpp0,
+                                          0.0,
+                                          std::max(aSpineLen, theRadius),
+                                          aHitP,
+                                          aHitPar,
+                                          aUs,
+                                          aVs,
+                                          aHitN))
+        {
+          return false; // V25_G3: curved end-wall terminates before opposite tangent rail
+        }
+        theOppU0 = aHitPar;
+      }
     }
     if (aRawEndLast[theSide].IsValid && !aRawEndLast[theSide].Segments.IsEmpty())
     {
@@ -1361,6 +1924,26 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
         {
           theOppU1 = aInt.ParamOnConic(1);
         }
+      }
+      else if (!aSeg0.IsPlanarAdj && !aSeg0.IsPerpToSupport && !aSeg0.AdjFace.IsNull())
+      {
+        gp_Pnt aHitP;
+        double aHitPar = aSpineLen, aUs = 0.0, aVs = 0.0;
+        gp_Dir aHitN;
+        if (!intersectLineWithFaceSurface(gp_Lin(aPOpp0, aAxis),
+                                          aSeg0.AdjFace,
+                                          aPOpp0.Translated(aSpineLen * gp_Vec(aAxis)),
+                                          aSpineLen,
+                                          std::max(aSpineLen, theRadius),
+                                          aHitP,
+                                          aHitPar,
+                                          aUs,
+                                          aVs,
+                                          aHitN))
+        {
+          return false;
+        }
+        theOppU1 = aHitPar;
       }
     }
     if (theOppU0 >= theOppU1 - aTol)
@@ -1487,9 +2070,16 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   thePlan.NeedsShallowWedge = false;
 
   // Clip outer-wire end chains on CliffSide to aDContact (Option B: active cliff-rail domain).
-  thePlan.EndChainFirst = clipEndChainToDist(aRawEndFirst[aChosen], aDContact, 0.0, true, aSpanTol);
-  thePlan.EndChainLast =
-    clipEndChainToDist(aRawEndLast[aChosen], aDContact, aSpineLen, false, aSpanTol);
+  thePlan.EndChainFirst =
+    clipEndChainToDist(aRawEndFirst[aChosen], aDContact, 0.0, true, aSpanTol, aPv, aAxis, aTrans[aChosen]);
+  thePlan.EndChainLast = clipEndChainToDist(aRawEndLast[aChosen],
+                                            aDContact,
+                                            aSpineLen,
+                                            false,
+                                            aSpanTol,
+                                            aPv,
+                                            aAxis,
+                                            aTrans[aChosen]);
 
   // V2-3 Pass 2: If a slanted or multi-segment end chain stopped early at an inward low shoulder
   // below aDContact, re-trace with theAllowInwardStep = true so the horizontal ledge + upper riser
@@ -1518,7 +2108,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
                                                           theTol3d,
                                                           true);
       const ChFi3d_EndBoundaryChain aClip2 =
-        clipEndChainToDist(aRaw2, aDContact, 0.0, true, aSpanTol);
+        clipEndChainToDist(aRaw2, aDContact, 0.0, true, aSpanTol, aPv, aAxis, aTrans[aChosen]);
       if (aClip2.IsValid && aClip2.ReachesContact)
       {
         thePlan.EndChainFirst = aClip2;
@@ -1545,7 +2135,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
                                                           theTol3d,
                                                           true);
       const ChFi3d_EndBoundaryChain aClip2 =
-        clipEndChainToDist(aRaw2, aDContact, aSpineLen, false, aSpanTol);
+        clipEndChainToDist(aRaw2, aDContact, aSpineLen, false, aSpanTol, aPv, aAxis, aTrans[aChosen]);
       if (aClip2.IsValid && aClip2.ReachesContact)
       {
         thePlan.EndChainLast = aClip2;
@@ -1585,10 +2175,12 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     (thePlan.CliffUFirst < -aSpanTol || thePlan.CliffULast > aSpineLen + aSpanTol);
   const bool aFirstNeedsCustom =
     thePlan.EndChainFirst.IsValid
-    && (thePlan.EndChainFirst.IsSlanted || thePlan.EndChainFirst.Segments.Length() >= 2);
+    && (thePlan.EndChainFirst.IsSlanted || thePlan.EndChainFirst.HasCurvedSeg
+        || thePlan.EndChainFirst.Segments.Length() >= 2);
   const bool aLastNeedsCustom =
     thePlan.EndChainLast.IsValid
-    && (thePlan.EndChainLast.IsSlanted || thePlan.EndChainLast.Segments.Length() >= 2);
+    && (thePlan.EndChainLast.IsSlanted || thePlan.EndChainLast.HasCurvedSeg
+        || thePlan.EndChainLast.Segments.Length() >= 2);
   thePlan.HasSlantedEnd = (aFirstNeedsCustom || aLastNeedsCustom);
 
   // Guardrail 4: Reject if any non-cliff obstacle on the support face (inner hole/slot,
@@ -1653,16 +2245,21 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     for (int k = 1; k <= theCh.Segments.Length(); ++k)
     {
       ChFi3d_EndBoundarySeg& aS = theCh.Segments.ChangeValue(k);
-      if (!aS.IsLine || !aS.IsPlanarAdj)
+      if (aS.AdjFace.IsNull())
       {
-        return false; // v1 gate: curved edge or non-planar end wall (V2-5)
+        return false;
       }
-      const gp_Pln aPlS = BRepAdaptor_Surface(aS.AdjFace, false).Plane();
-      const gp_Dir aNS  = aPlS.Axis().Direction();
+      BRepAdaptor_Surface aBasS(aS.AdjFace, false);
       if (aS.IsHorizontalStep)
       {
-        // V2-3: Horizontal step wall must be spine-parallel & intersect cylinder strictly in (0, aCylAng).
-        if (!aS.IsConvex || std::abs(aNS.Dot(aAxis)) > 1.e-4)
+        // V2-3: Horizontal step wall must be linear, planar, convex receding, spine-parallel & hit cylinder in (0, aCylAng).
+        if (!aS.IsLine || !aS.IsPlanarAdj || !aS.IsConvex)
+        {
+          return false;
+        }
+        const gp_Pln aPlS = aBasS.Plane();
+        const gp_Dir aNS  = aPlS.Axis().Direction();
+        if (std::abs(aNS.Dot(aAxis)) > 1.e-4)
         {
           return false;
         }
@@ -1719,12 +2316,38 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
         }
         aS.UWallStep = aBestU;
       }
-      else
+      else if (aS.IsLine && aS.IsPlanarAdj)
       {
-        // Constraint 3: reject grazing end-wall planes nearly parallel to spine axis
-        if (std::abs(aNS.Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
+        // Constraint 3: reject grazing planar end-wall nearly parallel to spine axis
+        const gp_Pln aPlS = aBasS.Plane();
+        if (std::abs(aPlS.Axis().Direction().Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
         {
           return false;
+        }
+      }
+      else
+      {
+        // V2-5: Curved edge or non-planar end wall — check supported surface type & 9-point grazing guard.
+        if (!isSupportedCurvedSurface(aBasS.GetType()))
+        {
+          return false;
+        }
+        constexpr int aNGraze = 9;
+        for (int g = 0; g < aNGraze; ++g)
+        {
+          const double aDg = aS.D0 + (aS.D1 - aS.D0) * (static_cast<double>(g) / (aNGraze - 1));
+          double       aUg = 0.0;
+          gp_Pnt       aPg;
+          if (!evalCurveUAtD(aS.Edge, aPv, aAxis, aVtSupDir, aDg, aUg, aPg))
+          {
+            return false;
+          }
+          gp_Dir aNg;
+          if (!evalSurfaceNormalAt(aS.AdjFace, aPg, aNg)
+              || std::abs(aNg.Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
+          {
+            return false; // V25_G1: grazing curved wall tangent <= 5 deg
+          }
         }
       }
     }
@@ -1841,70 +2464,19 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       {
         return false;
       }
-      BRepAdaptor_Curve aBcSp(aESplit);
-      if (aBcSp.GetType() != GeomAbs_Line)
-      {
-        return false;
-      }
-      TopoDS_Vertex aVa, aVb;
-      TopExp::Vertices(aESplit, aVa, aVb);
-      const TopoDS_Vertex aVOther  = aVk.IsSame(aVa) ? aVb : aVa;
-      const gp_Pnt        aPOther  = BRep_Tool::Pnt(aVOther);
-      const gp_Vec        aVEdge(aPVk, aPOther);
-      const double        aEdgeLen = aVEdge.Magnitude();
-      if (aEdgeLen <= aSpanTol)
-      {
-        return false;
-      }
-      const double aDotFwd = aVEdge.Dot(gp_Vec(aNFrontOut));
-      if (aExpForward && aDotFwd <= 1.e-3)
-      {
-        return false;
-      }
-      if (!aExpForward && aDotFwd >= -1.e-3)
-      {
-        return false;
-      }
-      const gp_Dir        aDirRay = aExpForward ? gp_Dir(aVEdge) : gp_Dir(-aVEdge);
-      IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirRay), IntAna_Quadric(aFilCyl));
-      if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
-      {
-        return false;
-      }
-      bool   aFound         = false;
-      bool   aFoundPastEdge = false;
-      double aBestT         = RealLast();
       double aBestU         = 0.0;
-      for (int r = 1; r <= aIntSp.NbPoints(); ++r)
-      {
-        const double aT = aIntSp.ParamOnConic(r);
-        if (aT <= aSpanTol)
-        {
-          continue;
-        }
-        double aUc = 0.0, aVc = 0.0;
-        ElSLib::CylinderParameters(aCylAx3, theRadius, aIntSp.Point(r), aUc, aVc);
-        while (aUc < -M_PI)
-          aUc += 2.0 * M_PI;
-        while (aUc >= M_PI)
-          aUc -= 2.0 * M_PI;
-        if (aUc <= Precision::Angular() || aUc >= aCylAng - Precision::Angular())
-        {
-          continue;
-        }
-        if (aExpForward && aT >= aEdgeLen - aSpanTol)
-        {
-          aFoundPastEdge = true;
-          continue;
-        }
-        if (aT < aBestT)
-        {
-          aFound = true;
-          aBestT = aT;
-          aBestU = aUc;
-        }
-      }
-      if (!aFound)
+      bool   aFoundPastEdge = false;
+      if (!intersectCreaseEdgeWithCyl(aESplit,
+                                      aVk,
+                                      aNFrontOut,
+                                      aExpForward,
+                                      aFilCyl,
+                                      aCylAx3,
+                                      theRadius,
+                                      aCylAng,
+                                      aSpanTol,
+                                      aBestU,
+                                      aFoundPastEdge))
       {
         if (aExpForward && aFoundPastEdge)
         {
@@ -1975,10 +2547,15 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
           {
             aUVal = theIsFirst ? std::max(aS.U0, aS.U1) : std::min(aS.U0, aS.U1);
           }
-          else
+          else if (aS.IsLine)
           {
             const double aFrac = std::max(0.0, std::min(1.0, (theD - aS.D0) / (aS.D1 - aS.D0)));
             aUVal              = aS.U0 + aFrac * (aS.U1 - aS.U0);
+          }
+          else
+          {
+            gp_Pnt aPtDummy;
+            evalCurveUAtD(aS.Edge, aPv, aAxis, aVtSupDir, theD, aUVal, aPtDummy);
           }
           if (!aMatched)
           {
@@ -2018,6 +2595,15 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
           aCheckDs.push_back(thePlan.EndChainLast.Segments.Value(k).D1);
         }
       }
+      if ((aFirstNeedsCustom && thePlan.EndChainFirst.HasCurvedSeg)
+          || (aLastNeedsCustom && thePlan.EndChainLast.HasCurvedSeg))
+      {
+        // V2-5: Add 9 interior height samples to catch curved mid-height bulges touching each other.
+        for (int m = 1; m <= 9; ++m)
+        {
+          aCheckDs.push_back(aDContact * (static_cast<double>(m) / 10.0));
+        }
+      }
       for (const double aDVal : aCheckDs)
       {
         const double aUL = evalChainUAtD(thePlan.EndChainFirst, aFirstNeedsCustom, true, 0.0, aDVal);
@@ -2044,20 +2630,55 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
         return true;
       }
       auto evalSegV = [&](const int theIdx, double& theV) -> bool {
-        const gp_Pln aPlk   = BRepAdaptor_Surface(theCh.Segments.Value(theIdx).AdjFace, false).Plane();
-        const gp_Dir aNk    = aPlk.Axis().Direction();
-        const double aDenom = gp_Vec(aAxis).Dot(gp_Vec(aNk));
-        if (std::abs(aDenom) <= THE_GRAZING_SIN_THRESHOLD)
+        const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(theIdx);
+        if (aSeg.IsPlanarAdj)
+        {
+          const gp_Pln aPlk   = BRepAdaptor_Surface(aSeg.AdjFace, false).Plane();
+          const gp_Dir aNk    = aPlk.Axis().Direction();
+          const double aDenom = gp_Vec(aAxis).Dot(gp_Vec(aNk));
+          if (std::abs(aDenom) <= THE_GRAZING_SIN_THRESHOLD)
+          {
+            return false;
+          }
+          const double aCk = gp_Vec(aCenter, aPlk.Location()).Dot(gp_Vec(aNk));
+          const double aNum =
+            aCk
+            - theRadius
+                * (std::cos(theUCyl) * gp_Vec(aCylX).Dot(gp_Vec(aNk))
+                   + std::sin(theUCyl) * gp_Vec(aCylY).Dot(gp_Vec(aNk)));
+          theV = aNum / aDenom;
+          return true;
+        }
+        // V2-5: Intersect constant-u_cyl cylinder generator line with curved AdjFace.
+        const gp_Pnt aGenOrg = aCenter.Translated(theRadius * std::cos(theUCyl) * gp_Vec(aCylX)
+                                                  + theRadius * std::sin(theUCyl) * gp_Vec(aCylY));
+        const double aDSupPt = gp_Vec(aPv, aGenOrg).Dot(gp_Vec(aVtSupDir));
+        double       aHintV  = theFallbackV;
+        gp_Pnt       aDummyP;
+        if (aDSupPt >= aSeg.D0 - aSpanTol && aDSupPt <= aSeg.D1 + aSpanTol)
+        {
+          evalCurveUAtD(aSeg.Edge, aPv, aAxis, aVtSupDir, aDSupPt, aHintV, aDummyP);
+        }
+        else
+        {
+          aHintV = 0.5 * (aSeg.U0 + aSeg.U1);
+        }
+        gp_Pnt aHitP;
+        double aUs = 0.0, aVs = 0.0;
+        gp_Dir aHitN;
+        if (!intersectLineWithFaceSurface(gp_Lin(aGenOrg, aAxis),
+                                          aSeg.AdjFace,
+                                          aGenOrg.Translated(aHintV * gp_Vec(aAxis)),
+                                          aHintV,
+                                          std::max(aSpineLen, theRadius),
+                                          aHitP,
+                                          theV,
+                                          aUs,
+                                          aVs,
+                                          aHitN))
         {
           return false;
         }
-        const double aCk = gp_Vec(aCenter, aPlk.Location()).Dot(gp_Vec(aNk));
-        const double aNum =
-          aCk
-          - theRadius
-              * (std::cos(theUCyl) * gp_Vec(aCylX).Dot(gp_Vec(aNk))
-                 + std::sin(theUCyl) * gp_Vec(aCylY).Dot(gp_Vec(aNk)));
-        theV = aNum / aDenom;
         return true;
       };
 
@@ -2249,18 +2870,27 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       return;
     }
 
-    // Constraint 7: P[0] = aOppLin intersect Pl(F_0) must lie strictly on bounded ArcOppBase.
+    // Constraint 7: P[0] = aOppLin intersect F_0 must lie strictly on bounded ArcOppBase.
     const ChFi3d_EndBoundarySeg& aSeg0 = theCh.Segments.Value(1);
     const TopoDS_Face&           aF0   = aSeg0.AdjFace;
     const TopoDS_Vertex&         aV0   = aSeg0.StartVtx;
-    const gp_Pln                 aPl0  = BRepAdaptor_Surface(aF0, false).Plane();
-    IntAna_IntConicQuad aIntBase(gp_Lin(aPOppRef, aAxis), aPl0, Precision::Angular(), Precision::Confusion());
-    if (!aIntBase.IsDone() || aIntBase.IsParallel() || aIntBase.NbPoints() < 1)
+    gp_Pnt                       aPBaseEnd;
+    double                       aBasePar = 0.0, aBaseU = 0.0, aBaseV = 0.0;
+    gp_Dir                       aBaseN;
+    if (!intersectLineWithFaceSurface(gp_Lin(aPOppRef, aAxis),
+                                      aF0,
+                                      aPOppRef.Translated(theCh.OppUAtEnd * gp_Vec(aAxis)),
+                                      theCh.OppUAtEnd,
+                                      std::max(aSpineLen, theRadius),
+                                      aPBaseEnd,
+                                      aBasePar,
+                                      aBaseU,
+                                      aBaseV,
+                                      aBaseN))
     {
       theCh.FitsInWallBounds = false;
       return;
     }
-    const gp_Pnt aPBaseEnd = aIntBase.Point(1);
 
     TopoDS_Edge aArcOppBase;
     for (TopExp_Explorer aExE(thePlan.OppFace, TopAbs_EDGE); aExE.More(); aExE.Next())
@@ -2336,8 +2966,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       {
         continue;
       }
-      const TopoDS_Vertex& aVk  = aSegLow.EndVtx;
-      const gp_Pnt         aPVk = BRep_Tool::Pnt(aVk);
+      const TopoDS_Vertex& aVk = aSegLow.EndVtx;
       TopoDS_Edge          aESplit;
       for (TopExp_Explorer aExE(aSegLow.AdjFace, TopAbs_EDGE); aExE.More(); aExE.Next())
       {
@@ -2371,54 +3000,19 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
         theCh.FitsInWallBounds = false;
         return;
       }
-      BRepAdaptor_Curve aBcSp(aESplit);
-      if (aBcSp.GetType() != GeomAbs_Line)
-      {
-        theCh.FitsInWallBounds = false;
-        return;
-      }
-      TopoDS_Vertex aVa, aVb;
-      TopExp::Vertices(aESplit, aVa, aVb);
-      const TopoDS_Vertex aVOther = aVk.IsSame(aVa) ? aVb : aVa;
-      const gp_Pnt        aPOther = BRep_Tool::Pnt(aVOther);
-      const gp_Vec        aVEdge(aPVk, aPOther);
-      const double        aEdgeLen = aVEdge.Magnitude();
-      if (aEdgeLen <= aSpanTol || aVEdge.Dot(gp_Vec(aNFrontOut)) <= 1.e-3)
-      {
-        theCh.FitsInWallBounds = false;
-        return;
-      }
-      const gp_Dir        aDirFwd(aVEdge);
-      IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirFwd), IntAna_Quadric(aFilCyl));
-      if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
-      {
-        theCh.FitsInWallBounds = false;
-        return;
-      }
-      bool   aFound = false;
-      double aBestT = RealLast();
       double aBestU = 0.0;
-      for (int r = 1; r <= aIntSp.NbPoints(); ++r)
-      {
-        const double aT = aIntSp.ParamOnConic(r);
-        if (aT <= aSpanTol || aT >= aEdgeLen - aSpanTol)
-        {
-          continue;
-        }
-        double aUc = 0.0, aVc = 0.0;
-        ElSLib::CylinderParameters(aCylAx3, theRadius, aIntSp.Point(r), aUc, aVc);
-        while (aUc < -M_PI)
-          aUc += 2.0 * M_PI;
-        while (aUc >= M_PI)
-          aUc -= 2.0 * M_PI;
-        if (aUc > Precision::Angular() && aUc < aCylAng - Precision::Angular() && aT < aBestT)
-        {
-          aFound = true;
-          aBestT = aT;
-          aBestU = aUc;
-        }
-      }
-      if (!aFound)
+      bool   aPastE = false;
+      if (!intersectCreaseEdgeWithCyl(aESplit,
+                                      aVk,
+                                      aNFrontOut,
+                                      true,
+                                      aFilCyl,
+                                      aCylAx3,
+                                      theRadius,
+                                      aCylAng,
+                                      aSpanTol,
+                                      aBestU,
+                                      aPastE))
       {
         theCh.FitsInWallBounds = false;
         return;
@@ -2437,38 +3031,77 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       }
     }
 
-    // Constraint 9a: 17-point analytical ellipse classification strictly inside each F_k.
+    // Constraint 9a: 17-point end-cap curve classification strictly inside each F_k (planar & curved).
     const double aClassTol = std::max(theTol3d, 1.e-5);
     for (int k = 0; k < aN; ++k)
     {
-      TopoDS_Face aFkFwd = theCh.Segments.Value(k + 1).AdjFace;
+      const ChFi3d_EndBoundarySeg& aSegK = theCh.Segments.Value(k + 1);
+      TopoDS_Face                  aFkFwd = aSegK.AdjFace;
       aFkFwd.Orientation(TopAbs_FORWARD);
-      const gp_Pln            aPlk   = BRepAdaptor_Surface(aFkFwd, false).Plane();
-      const gp_Dir            aNk    = aPlk.Axis().Direction();
-      const double            aDenom = gp_Vec(aAxis).Dot(gp_Vec(aNk));
-      const double            aCk    = gp_Vec(aCenter, aPlk.Location()).Dot(gp_Vec(aNk));
       BRepTopAdaptor_FClass2d aFkClass(aFkFwd, aClassTol);
-      const double            aU0k = aUJoints[k];
-      const double            aU1k = aUJoints[k + 1];
+      const double            aU0k   = aUJoints[k];
+      const double            aU1k   = aUJoints[k + 1];
       constexpr int           aNSamp = 17;
-      for (int s = 1; s < aNSamp - 1; ++s)
+      if (aSegK.IsPlanarAdj)
       {
-        const double aUk = aU0k + (aU1k - aU0k) * (static_cast<double>(s) / (aNSamp - 1));
-        const double aVk =
-          (aCk
-           - theRadius
-               * (std::cos(aUk) * gp_Vec(aCylX).Dot(gp_Vec(aNk))
-                  + std::sin(aUk) * gp_Vec(aCylY).Dot(gp_Vec(aNk))))
-          / aDenom;
-        const gp_Pnt aPk = aCenter.Translated(theRadius * std::cos(aUk) * gp_Vec(aCylX)
-                                              + theRadius * std::sin(aUk) * gp_Vec(aCylY)
-                                              + aVk * gp_Vec(aAxis));
-        double       aUf = 0.0, aVf = 0.0;
-        ElSLib::PlaneParameters(aPlk.Position(), aPk, aUf, aVf);
-        if (aFkClass.Perform(gp_Pnt2d(aUf, aVf)) != TopAbs_IN)
+        const gp_Pln aPlk   = BRepAdaptor_Surface(aFkFwd, false).Plane();
+        const gp_Dir aNk    = aPlk.Axis().Direction();
+        const double aDenom = gp_Vec(aAxis).Dot(gp_Vec(aNk));
+        const double aCk    = gp_Vec(aCenter, aPlk.Location()).Dot(gp_Vec(aNk));
+        for (int s = 1; s < aNSamp - 1; ++s)
         {
-          theCh.FitsInWallBounds = false;
-          return;
+          const double aUk = aU0k + (aU1k - aU0k) * (static_cast<double>(s) / (aNSamp - 1));
+          const double aVk =
+            (aCk
+             - theRadius
+                 * (std::cos(aUk) * gp_Vec(aCylX).Dot(gp_Vec(aNk))
+                    + std::sin(aUk) * gp_Vec(aCylY).Dot(gp_Vec(aNk))))
+            / aDenom;
+          const gp_Pnt aPk = aCenter.Translated(theRadius * std::cos(aUk) * gp_Vec(aCylX)
+                                                + theRadius * std::sin(aUk) * gp_Vec(aCylY)
+                                                + aVk * gp_Vec(aAxis));
+          double       aUf = 0.0, aVf = 0.0;
+          ElSLib::PlaneParameters(aPlk.Position(), aPk, aUf, aVf);
+          if (aFkClass.Perform(gp_Pnt2d(aUf, aVf)) != TopAbs_IN)
+          {
+            theCh.FitsInWallBounds = false;
+            return;
+          }
+        }
+      }
+      else
+      {
+        for (int s = 1; s < aNSamp - 1; ++s)
+        {
+          const double aUk = aU0k + (aU1k - aU0k) * (static_cast<double>(s) / (aNSamp - 1));
+          const gp_Pnt aGenOrg =
+            aCenter.Translated(theRadius * std::cos(aUk) * gp_Vec(aCylX)
+                               + theRadius * std::sin(aUk) * gp_Vec(aCylY));
+          const double aDSupPt = gp_Vec(aPv, aGenOrg).Dot(gp_Vec(aVtSupDir));
+          double       aHintV  = 0.5 * (aSegK.U0 + aSegK.U1);
+          gp_Pnt       aDummyP;
+          if (aDSupPt >= aSegK.D0 - aSpanTol && aDSupPt <= aSegK.D1 + aSpanTol)
+          {
+            evalCurveUAtD(aSegK.Edge, aPv, aAxis, aVtSupDir, aDSupPt, aHintV, aDummyP);
+          }
+          gp_Pnt aPk;
+          double aVk = 0.0, aUf = 0.0, aVf = 0.0;
+          gp_Dir aNk;
+          if (!intersectLineWithFaceSurface(gp_Lin(aGenOrg, aAxis),
+                                            aFkFwd,
+                                            aGenOrg.Translated(aHintV * gp_Vec(aAxis)),
+                                            aHintV,
+                                            std::max(aSpineLen, theRadius),
+                                            aPk,
+                                            aVk,
+                                            aUf,
+                                            aVf,
+                                            aNk)
+              || aFkClass.Perform(gp_Pnt2d(aUf, aVf)) != TopAbs_IN)
+          {
+            theCh.FitsInWallBounds = false;
+            return;
+          }
         }
       }
     }

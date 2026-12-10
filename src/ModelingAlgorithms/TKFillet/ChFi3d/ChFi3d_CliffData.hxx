@@ -104,6 +104,8 @@ struct ChFi3d_EndBoundarySeg
   bool          SameFaceWithPrev   = false;
   bool          IsHorizontalStep   = false; //!< V2-3: spine-parallel ledge/shoulder segment (d = const, u = UWallStep).
   double        UWallStep          = 0.0;   //!< V2-3: constant cylinder angle u for IsHorizontalStep segment.
+  double        SegUMin            = 0.0;   //!< V2-5: true sampled min u along curved/linear edge.
+  double        SegUMax            = 0.0;   //!< V2-5: true sampled max u along curved/linear edge.
 };
 
 //! Ordered outer-wire end-boundary chain on CliffSide leaving VFirst (isFirst=true) or VLast (isFirst=false).
@@ -119,6 +121,7 @@ struct ChFi3d_EndBoundaryChain
   bool                                        IsFullAtEnd       = false; //!< True when ReachesContact && !TopVtx.IsNull().
   bool                                        HasConcaveSeg     = false; //!< True if any active segment is concave (!IsConvex).
   bool                                        HasMixedConvexity = false; //!< True if active segments mix convex & concave.
+  bool                                        HasCurvedSeg      = false; //!< V2-5: true if any active segment has !IsLine || !IsPlanarAdj.
   bool                                        FitsInWallBounds  = true;  //!< True if concave end-wall bounds contain full fillet end-cap.
   double                                      ReachDist       = 0.0;
   double                                      UAtContact      = 0.0;   //!< Unclamped u at ReachDist (rel. to aPv).

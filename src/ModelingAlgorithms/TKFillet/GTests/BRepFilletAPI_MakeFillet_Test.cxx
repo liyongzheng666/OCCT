@@ -3752,3 +3752,172 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffV23_SlantedOverhangAndCantilever)
 
   runExpectRefuse("V23_G8_RadiusTooLargeForSlab", aS01, 200.0);
 }
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffV25_CurvedEndWallsAndCreases)
+{
+  auto unify = [](const TopoDS_Shape& theS) {
+    ShapeUpgrade_UnifySameDomain aU(theS, true, true, false);
+    aU.Build();
+    return aU.Shape();
+  };
+
+  auto findSpineY0Z0 = [](const TopoDS_Shape& theS) -> TopoDS_Edge {
+    TopoDS_Edge aBest;
+    double      aBestLen = -1.0;
+    for (TopExp_Explorer aEx(theS, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aEx.Current());
+      TopoDS_Vertex      aV1, aV2;
+      TopExp::Vertices(aE, aV1, aV2);
+      if (aV1.IsNull() || aV2.IsNull())
+      {
+        continue;
+      }
+      const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+      const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+      if (std::abs(aP1.Y()) < 1.e-3 && std::abs(aP2.Y()) < 1.e-3 && std::abs(aP1.Z()) < 1.e-3
+          && std::abs(aP2.Z()) < 1.e-3)
+      {
+        const double aLen = aP1.Distance(aP2);
+        if (aLen > aBestLen)
+        {
+          aBestLen = aLen;
+          aBest    = aE;
+        }
+      }
+    }
+    return aBest;
+  };
+
+  auto mkLine = [](double x0, double z0, double x1, double z1) {
+    return BRepBuilderAPI_MakeEdge(gp_Pnt(x0, 0.0, z0), gp_Pnt(x1, 0.0, z1)).Edge();
+  };
+  auto mkArc = [](double x0, double z0, double xm, double zm, double x1, double z1) {
+    return BRepBuilderAPI_MakeEdge(
+             GC_MakeArcOfCircle(gp_Pnt(x0, 0.0, z0), gp_Pnt(xm, 0.0, zm), gp_Pnt(x1, 0.0, z1))
+               .Value())
+      .Edge();
+  };
+  auto makeCurvedBoss = [](const std::vector<TopoDS_Edge>& theEdges, double theDepth) {
+    BRepBuilderAPI_MakeWire aMW;
+    for (const TopoDS_Edge& aE : theEdges)
+    {
+      aMW.Add(aE);
+    }
+    TopoDS_Shape aPrism =
+      BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aMW.Wire()).Face(), gp_Vec(0.0, -theDepth, 0.0))
+        .Shape();
+    GProp_GProps aP;
+    BRepGProp::VolumeProperties(aPrism, aP);
+    if (aP.Mass() < 0.0)
+    {
+      aPrism.Reverse();
+    }
+    return aPrism;
+  };
+
+  const TopoDS_Shape aSlab =
+    BRepPrimAPI_MakeBox(gp_Pnt(-50.0, -40.0, -12.0), gp_Pnt(80.0, 70.0, 0.0)).Shape();
+
+  auto runExpectOk = [&](const char*         theName,
+                         const TopoDS_Shape& theBase,
+                         double              theR,
+                         int                 theExpFaces,
+                         double              theExpDVol) {
+    const TopoDS_Edge aSp = findSpineY0Z0(theBase);
+    ASSERT_FALSE(aSp.IsNull()) << theName;
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(theBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFil(theBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(theR, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone()) << theName;
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid()) << theName;
+    EXPECT_TRUE(checkBopValid(aFil.Shape())) << theName;
+
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces;
+    TopExp::MapShapes(aFil.Shape(), TopAbs_FACE, aFaces);
+    if (theExpFaces > 0)
+    {
+      EXPECT_EQ(aFaces.Extent(), theExpFaces) << theName;
+    }
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), theExpDVol, 0.5) << theName;
+  };
+
+  auto runExpectRefuse = [&](const char* theName, const TopoDS_Shape& theBase, double theR) {
+    const TopoDS_Edge aSp = findSpineY0Z0(theBase);
+    ASSERT_FALSE(aSp.IsNull()) << theName;
+    BRepFilletAPI_MakeFillet aFil(theBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(theR, aSp);
+    aFil.Build();
+    EXPECT_FALSE(aFil.IsDone()) << theName << " should cleanly refuse";
+  };
+
+  // V25_01: Arc + Line (V2_5_Solid prototype, SW 2026 F=12, dVol=14862.019)
+  const TopoDS_Shape aS01 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makeCurvedBoss({mkLine(0, 0, 40, 0),
+                                     mkLine(40, 0, 40, 40),
+                                     mkLine(40, 40, 12, 40),
+                                     mkLine(12, 40, 8, 22),
+                                     mkArc(8, 22, 6, 10, 0, 0)},
+                                    26.0))
+      .Shape());
+  runExpectOk("V25_01_Proto_ArcPlusLine", aS01, 45.0, 12, 14862.085);
+
+  // V25_02: Single inward circular arc (SW 2026 F=11, dVol=14988.714)
+  const TopoDS_Shape aS02 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makeCurvedBoss({mkLine(0, 0, 40, 0),
+                                     mkLine(40, 0, 40, 40),
+                                     mkLine(40, 40, 4, 40),
+                                     mkArc(4, 40, 8, 20, 0, 0)},
+                                    26.0))
+      .Shape());
+  runExpectOk("V25_02_ArcInward", aS02, 45.0, 11, 14988.780);
+
+  // V25_05: Symmetric dual inward arcs (exact dVol=13059.192, SW F=11)
+  const TopoDS_Shape aS05 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makeCurvedBoss({mkLine(0, 0, 40, 0),
+                                     mkArc(40, 0, 32, 20, 36, 40),
+                                     mkLine(36, 40, 4, 40),
+                                     mkArc(4, 40, 8, 20, 0, 0)},
+                                    26.0))
+      .Shape());
+  runExpectOk("V25_05_DualArcs", aS05, 45.0, 11, 13059.190);
+
+  // V25_12: 3D vertical cylinder curving in X-Y (curved base seam zob3d, SW F=11, dVol=16471.475)
+  BRepBuilderAPI_MakeWire aMW12;
+  aMW12.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(40, 0, 0)).Edge());
+  aMW12.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(40, 0, 0), gp_Pnt(40, -30, 0)).Edge());
+  aMW12.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(40, -30, 0), gp_Pnt(0, -30, 0)).Edge());
+  aMW12.Add(BRepBuilderAPI_MakeEdge(
+              GC_MakeArcOfCircle(gp_Pnt(0, -30, 0), gp_Pnt(-0.5, -15, 0), gp_Pnt(0, 0, 0)).Value())
+              .Edge());
+  TopoDS_Shape aBoss12 =
+    BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aMW12.Wire()).Face(), gp_Vec(0, 0, 40)).Shape();
+  GProp_GProps aP12;
+  BRepGProp::VolumeProperties(aBoss12, aP12);
+  if (aP12.Mass() < 0.0)
+  {
+    aBoss12.Reverse();
+  }
+  const TopoDS_Shape aS12 = unify(BRepAlgoAPI_Fuse(aSlab, aBoss12).Shape());
+  runExpectOk("V25_12_3D_VertCyl_R225", aS12, 45.0, 11, 16471.408);
+
+  // V25_G1: Grazing semicircle arc (tangent becomes horizontal at z=0 and z=40) -> clean refusal
+  const TopoDS_Shape aSG1 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makeCurvedBoss({mkLine(0, 0, 40, 0),
+                                     mkLine(40, 0, 40, 40),
+                                     mkLine(40, 40, 0, 40),
+                                     mkArc(0, 40, 20, 20, 0, 0)},
+                                    26.0))
+      .Shape());
+  runExpectRefuse("V25_G1_GrazingArc_TangentHoriz", aSG1, 45.0);
+}

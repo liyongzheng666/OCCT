@@ -1277,9 +1277,9 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
   for (int k = 1; k <= aN; ++k)
   {
     const ChFi3d_EndBoundarySeg& aSeg = aChain.Segments.Value(k);
-    if (!aSeg.IsLine || !aSeg.IsPlanarAdj || aSeg.AdjFace.IsNull())
+    if (aSeg.AdjFace.IsNull())
     {
-      throw Standard_Failure("PerformCliffMultiFaceEndCorner : non-planar end wall");
+      throw Standard_Failure("PerformCliffMultiFaceEndCorner : null end wall face");
     }
   }
 
@@ -1409,17 +1409,168 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     return TopAbs_FORWARD;
   };
 
-  // 1. Build ordered chain of N+1 boundary points P[0..N] from bottom (OppSide) to top (CliffSide).
-  std::vector<gp_Pnt>        aPts(aN + 1);
-  std::vector<gp_Pnt2d>      aUVCyl(aN + 1);
-  std::vector<int>           aIPs(aN + 1, 0);
-  std::vector<bool>          aIsVtx(aN + 1, false);
-  std::vector<TopoDS_Edge>   aSplitEdges(aN);          // indices 1..N-1
-  std::vector<TopoDS_Vertex> aSplitBackV(aN);          // indices 1..N-1
-  std::vector<gp_Dir>        aSplitDirs(aN);           // indices 1..N-1
-  std::vector<bool>          aIsConcaveCrease(aN, false); // indices 1..N-1
+  // V2-5: General curved-surface helpers (unwrap base surface, UV projection with periodic chart alignment,
+  // and 2D PCurve projection onto planar or curved faces).
+  auto unwrapFaceSurface = [](const TopoDS_Face& theFace) -> occ::handle<Geom_Surface> {
+    TopLoc_Location           aLoc;
+    occ::handle<Geom_Surface> aS = BRep_Tool::Surface(theFace, aLoc);
+    if (aS.IsNull())
+    {
+      return aS;
+    }
+    occ::handle<Geom_RectangularTrimmedSurface> aTrim =
+      occ::down_cast<Geom_RectangularTrimmedSurface>(aS);
+    if (!aTrim.IsNull())
+    {
+      aS = aTrim->BasisSurface();
+    }
+    if (!aLoc.IsIdentity())
+    {
+      aS = occ::down_cast<Geom_Surface>(aS->Transformed(aLoc.Transformation()));
+    }
+    return aS;
+  };
 
-  const TopoDS_Face aFSupCliff = TopoDS::Face(DStr.Shape(theFd->Index(aCliffSide)));
+  auto alignUVToFaceChart = [&](const TopoDS_Face&               theFace,
+                                const occ::handle<Geom_Surface>& theSurf,
+                                double&                          theU,
+                                double&                          theV) {
+    double aFU1 = 0.0, aFU2 = 0.0, aFV1 = 0.0, aFV2 = 0.0;
+    BRepTools::UVBounds(theFace, aFU1, aFU2, aFV1, aFV2);
+    if (theSurf->IsUPeriodic())
+    {
+      const double aPer = theSurf->UPeriod();
+      theU += std::round((0.5 * (aFU1 + aFU2) - theU) / aPer) * aPer;
+    }
+    if (theSurf->IsVPeriodic())
+    {
+      const double aPer = theSurf->VPeriod();
+      theV += std::round((0.5 * (aFV1 + aFV2) - theV) / aPer) * aPer;
+    }
+  };
+
+  auto projectPointOnFaceUV = [&](const gp_Pnt&      thePt,
+                                  const TopoDS_Face& theFace,
+                                  gp_Pnt2d&          theOutUV) -> bool {
+    BRepAdaptor_Surface aBas(theFace, false);
+    if (aBas.GetType() == GeomAbs_Plane)
+    {
+      double aU = 0.0, aV = 0.0;
+      ElSLib::PlaneParameters(aBas.Plane().Position(), thePt, aU, aV);
+      theOutUV.SetCoord(aU, aV);
+      return true;
+    }
+    occ::handle<Geom_Surface> aSurf = unwrapFaceSurface(theFace);
+    if (aSurf.IsNull())
+    {
+      return false;
+    }
+    double aU1, aU2, aV1, aV2;
+    aSurf->Bounds(aU1, aU2, aV1, aV2);
+    double aFU1, aFU2, aFV1, aFV2;
+    BRepTools::UVBounds(theFace, aFU1, aFU2, aFV1, aFV2);
+    const double aSpan = std::max(4.0 * aCylSurf->Radius(), 100.0);
+    if (Precision::IsInfinite(aU1))
+      aU1 = aFU1 - aSpan;
+    if (Precision::IsInfinite(aU2))
+      aU2 = aFU2 + aSpan;
+    if (Precision::IsInfinite(aV1))
+      aV1 = aFV1 - aSpan;
+    if (Precision::IsInfinite(aV2))
+      aV2 = aFV2 + aSpan;
+    GeomAdaptor_Surface aGas(aSurf, aU1, aU2, aV1, aV2);
+    Extrema_ExtPS       aExt(thePt, aGas, Precision::PConfusion(), Precision::PConfusion());
+    if (!aExt.IsDone() || aExt.NbExt() < 1)
+    {
+      return false;
+    }
+    int    aBest  = 1;
+    double aMinSq = aExt.SquareDistance(1);
+    for (int i = 2; i <= aExt.NbExt(); ++i)
+    {
+      if (aExt.SquareDistance(i) < aMinSq)
+      {
+        aMinSq = aExt.SquareDistance(i);
+        aBest  = i;
+      }
+    }
+    double aU = 0.0, aV = 0.0;
+    aExt.Point(aBest).Parameter(aU, aV);
+    alignUVToFaceChart(theFace, aSurf, aU, aV);
+    theOutUV.SetCoord(aU, aV);
+    return true;
+  };
+
+  auto alignPCurveToFaceChart = [&](const occ::handle<Geom2d_Curve>& thePc,
+                                    const TopoDS_Face&               theFace,
+                                    const gp_Pnt2d&                  theRefUV) {
+    if (thePc.IsNull())
+    {
+      return;
+    }
+    occ::handle<Geom_Surface> aSurf = unwrapFaceSurface(theFace);
+    if (aSurf.IsNull())
+    {
+      return;
+    }
+    const gp_Pnt2d aMid = thePc->Value(0.5 * (thePc->FirstParameter() + thePc->LastParameter()));
+    double         aShiftU = 0.0, aShiftV = 0.0;
+    if (aSurf->IsUPeriodic())
+    {
+      const double aPer = aSurf->UPeriod();
+      aShiftU           = std::round((theRefUV.X() - aMid.X()) / aPer) * aPer;
+    }
+    if (aSurf->IsVPeriodic())
+    {
+      const double aPer = aSurf->VPeriod();
+      aShiftV           = std::round((theRefUV.Y() - aMid.Y()) / aPer) * aPer;
+    }
+    if (std::abs(aShiftU) > Precision::PConfusion() || std::abs(aShiftV) > Precision::PConfusion())
+    {
+      thePc->Translate(gp_Vec2d(aShiftU, aShiftV));
+    }
+  };
+
+  auto make2dCurveOnFace = [&](const occ::handle<Geom_Curve>& theC3d,
+                               const TopoDS_Face&             theFace,
+                               const gp_Pnt2d&                theRefUV) -> occ::handle<Geom2d_Curve> {
+    BRepAdaptor_Surface aBas(theFace, false);
+    if (aBas.GetType() == GeomAbs_Plane)
+    {
+      occ::handle<Geom_TrimmedCurve> aTc = occ::down_cast<Geom_TrimmedCurve>(theC3d);
+      occ::handle<Geom_Line>         aLn =
+        occ::down_cast<Geom_Line>(aTc.IsNull() ? theC3d : aTc->BasisCurve());
+      if (!aLn.IsNull())
+      {
+        const double aF = theC3d->FirstParameter();
+        const double aL = theC3d->LastParameter();
+        return new Geom2d_TrimmedCurve(
+          makeLine2dOnPlane(theC3d->Value(aF), aLn->Lin().Direction(), aBas.Plane()),
+          0.0,
+          aL - aF);
+      }
+    }
+    occ::handle<Geom_Surface> aSurf = unwrapFaceSurface(theFace);
+    occ::handle<Geom2d_Curve> aPc   = GeomProjLib::Curve2d(theC3d, aSurf);
+    if (!aPc.IsNull())
+    {
+      alignPCurveToFaceChart(aPc, theFace, theRefUV);
+    }
+    return aPc;
+  };
+
+  // 1. Build ordered chain of N+1 boundary points P[0..N] from bottom (OppSide) to top (CliffSide).
+  std::vector<gp_Pnt>                  aPts(aN + 1);
+  std::vector<gp_Pnt2d>                aUVCyl(aN + 1);
+  std::vector<int>                     aIPs(aN + 1, 0);
+  std::vector<bool>                    aIsVtx(aN + 1, false);
+  std::vector<TopoDS_Edge>             aSplitEdges(aN);          // indices 1..N-1
+  std::vector<TopoDS_Vertex>           aSplitBackV(aN);          // indices 1..N-1
+  std::vector<gp_Dir>                  aSplitDirs(aN);           // indices 1..N-1
+  std::vector<bool>                    aIsConcaveCrease(aN, false); // indices 1..N-1
+  std::vector<occ::handle<Geom_Curve>> aSplitCurves(aN);         // V2-5: trimmed curved crease (Vtx->P[k])
+
+  const TopoDS_Face aFSupCliff  = TopoDS::Face(DStr.Shape(theFd->Index(aCliffSide)));
   const gp_Pln      aPlSupCliff = BRepAdaptor_Surface(aFSupCliff, false).Plane();
   gp_Dir            aNSupOut =
     aPlSupCliff.Position().XDirection().Crossed(aPlSupCliff.Position().YDirection());
@@ -1428,22 +1579,71 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     aNSupOut.Reverse();
   }
 
-  // 1a. P[0] on OppSide tangent line intersecting Pl(F_0).
-  const TopoDS_Face& aF0  = aChain.Segments.Value(1).AdjFace;
-  const gp_Pln       aPl0 = BRepAdaptor_Surface(aF0, false).Plane();
+  // 1a. P[0] on OppSide tangent line intersecting F_0 (planar or curved).
+  const TopoDS_Face&     aF0 = aChain.Segments.Value(1).AdjFace;
   occ::handle<Geom_Line> aOppLin =
     occ::down_cast<Geom_Line>(DStr.Curve(theFd->Interference(aOppSide).LineIndex()).Curve());
   if (aOppLin.IsNull())
   {
     throw Standard_Failure("PerformCliffMultiFaceEndCorner : non-linear opp interference");
   }
-  IntAna_IntConicQuad aIntBase(aOppLin->Lin(), aPl0, Precision::Angular(), Precision::Confusion());
-  if (!aIntBase.IsDone() || aIntBase.IsParallel() || aIntBase.NbPoints() < 1)
+  gp_Pnt aPBaseEnd;
+  double aVOppEnd = 0.0;
   {
-    throw Standard_Failure("PerformCliffMultiFaceEndCorner : opp line missed F_0");
+    BRepAdaptor_Surface aBas0(aF0, false);
+    if (aBas0.GetType() == GeomAbs_Plane)
+    {
+      IntAna_IntConicQuad aIntBase(aOppLin->Lin(),
+                                   aBas0.Plane(),
+                                   Precision::Angular(),
+                                   Precision::Confusion());
+      if (!aIntBase.IsDone() || aIntBase.IsParallel() || aIntBase.NbPoints() < 1)
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : opp line missed F_0");
+      }
+      aPBaseEnd = aIntBase.Point(1);
+      aVOppEnd  = aIntBase.ParamOnConic(1);
+    }
+    else
+    {
+      occ::handle<Geom_Surface> aSurf0 = unwrapFaceSurface(aF0);
+      double                    aU1, aU2, aV1, aV2;
+      aSurf0->Bounds(aU1, aU2, aV1, aV2);
+      double aFU1, aFU2, aFV1, aFV2;
+      BRepTools::UVBounds(aF0, aFU1, aFU2, aFV1, aFV2);
+      const double aSpan = std::max(4.0 * aCylSurf->Radius(), 100.0);
+      if (Precision::IsInfinite(aU1))
+        aU1 = aFU1 - aSpan;
+      if (Precision::IsInfinite(aU2))
+        aU2 = aFU2 + aSpan;
+      if (Precision::IsInfinite(aV1))
+        aV1 = aFV1 - aSpan;
+      if (Precision::IsInfinite(aV2))
+        aV2 = aFV2 + aSpan;
+      occ::handle<GeomAdaptor_Curve> aHLine =
+        new GeomAdaptor_Curve(aOppLin, aChain.OppUAtEnd - aSpan, aChain.OppUAtEnd + aSpan);
+      occ::handle<GeomAdaptor_Surface> aHS0 = new GeomAdaptor_Surface(aSurf0, aU1, aU2, aV1, aV2);
+      IntCurveSurface_HInter           aInter0;
+      aInter0.Perform(aHLine, aHS0);
+      if (!aInter0.IsDone() || aInter0.NbPoints() < 1)
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : opp line missed curved F_0");
+      }
+      int    aBestI   = 1;
+      double aBestDel = std::abs(aInter0.Point(1).W() - aChain.OppUAtEnd);
+      for (int i = 2; i <= aInter0.NbPoints(); ++i)
+      {
+        const double aDel = std::abs(aInter0.Point(i).W() - aChain.OppUAtEnd);
+        if (aDel < aBestDel)
+        {
+          aBestDel = aDel;
+          aBestI   = i;
+        }
+      }
+      aPBaseEnd = aInter0.Point(aBestI).Pnt();
+      aVOppEnd  = aInter0.Point(aBestI).W();
+    }
   }
-  const gp_Pnt aPBaseEnd = aIntBase.Point(1);
-  const double aVOppEnd  = aIntBase.ParamOnConic(1);
   theFd->ChangeInterference(aOppSide).SetParameter(aVOppEnd, theIsFirst);
 
   aPts[0]   = aPBaseEnd;
@@ -1617,64 +1817,163 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     }
 
     BRepAdaptor_Curve aBcSp(aESplit);
-    if (aBcSp.GetType() != GeomAbs_Line)
-    {
-      throw Standard_Failure("PerformCliffMultiFaceEndCorner : non-linear crease edge");
-    }
-
-    TopoDS_Vertex aVa, aVb;
+    TopoDS_Vertex     aVa, aVb;
     TopExp::Vertices(aESplit, aVa, aVb);
     const TopoDS_Vertex aVBack = aVk.IsSame(aVa) ? aVb : aVa;
-    const gp_Pnt        aPBack = BRep_Tool::Pnt(aVBack);
-    const gp_Vec        aVFromVk(aPVk, aPBack);
-    const double        aEdgeLen = aVFromVk.Magnitude();
-    if (aEdgeLen <= Precision::Confusion())
-    {
-      throw Standard_Failure("PerformCliffMultiFaceEndCorner : degenerate crease edge");
-    }
-    const bool   aForwardCrease = (aVFromVk.Dot(gp_Vec(aNSupOut)) > 1.e-3);
-    const gp_Dir aDirExt        = aForwardCrease ? gp_Dir(aVFromVk) : gp_Dir(gp_Vec(aPBack, aPVk));
 
-    IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirExt), IntAna_Quadric(aCylSurf->Cylinder()));
-    if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
-    {
-      throw Standard_Failure("PerformCliffMultiFaceEndCorner : crease missed fillet cylinder");
-    }
-
-    bool   aFound = false;
-    double aBestT = RealLast();
+    bool   aFound         = false;
+    bool   aForwardCrease = false;
+    gp_Dir aDirExt(1.0, 0.0, 0.0);
     gp_Pnt aBestP;
     double aBestUc = 0.0, aBestVc = 0.0;
-    for (int r = 1; r <= aIntSp.NbPoints(); ++r)
+
+    if (aBcSp.GetType() == GeomAbs_Line)
     {
-      const double aT = aIntSp.ParamOnConic(r);
-      if (aT <= tolapp3d)
+      const gp_Pnt aPBack = BRep_Tool::Pnt(aVBack);
+      const gp_Vec aVFromVk(aPVk, aPBack);
+      const double aEdgeLen = aVFromVk.Magnitude();
+      if (aEdgeLen <= Precision::Confusion())
       {
-        continue;
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : degenerate crease edge");
       }
-      if (aForwardCrease && aT >= aEdgeLen - tolapp3d)
+      aForwardCrease = (aVFromVk.Dot(gp_Vec(aNSupOut)) > 1.e-3);
+      aDirExt        = aForwardCrease ? gp_Dir(aVFromVk) : gp_Dir(gp_Vec(aPBack, aPVk));
+
+      IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirExt), IntAna_Quadric(aCylSurf->Cylinder()));
+      if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
       {
-        continue;
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : crease missed fillet cylinder");
       }
-      const gp_Pnt aPr = aIntSp.Point(r);
-      double       aUc = 0.0, aVc = 0.0;
-      ElSLib::CylinderParameters(aCylSurf->Position(), aCylSurf->Radius(), aPr, aUc, aVc);
-      while (aUc < aUMinCyl - M_PI)
+
+      double aBestT = RealLast();
+      for (int r = 1; r <= aIntSp.NbPoints(); ++r)
       {
-        aUc += 2.0 * M_PI;
+        const double aT = aIntSp.ParamOnConic(r);
+        if (aT <= tolapp3d)
+        {
+          continue;
+        }
+        if (aForwardCrease && aT >= aEdgeLen - tolapp3d)
+        {
+          continue;
+        }
+        const gp_Pnt aPr = aIntSp.Point(r);
+        double       aUc = 0.0, aVc = 0.0;
+        ElSLib::CylinderParameters(aCylSurf->Position(), aCylSurf->Radius(), aPr, aUc, aVc);
+        while (aUc < aUMinCyl - M_PI)
+        {
+          aUc += 2.0 * M_PI;
+        }
+        while (aUc >= aUMinCyl + M_PI)
+        {
+          aUc -= 2.0 * M_PI;
+        }
+        if (aUc > aUMinCyl + Precision::Angular() && aUc < aUMaxCyl - Precision::Angular()
+            && aT < aBestT)
+        {
+          aFound  = true;
+          aBestT  = aT;
+          aBestP  = aPr;
+          aBestUc = aUc;
+          aBestVc = aVc;
+        }
       }
-      while (aUc >= aUMinCyl + M_PI)
+    }
+    else
+    {
+      // V2-5: Curved internal crease edge intersected with fillet cylinder.
+      double                  aCf = 0.0, aCl = 0.0;
+      TopLoc_Location         aLoc;
+      occ::handle<Geom_Curve> aGeomC = BRep_Tool::Curve(aESplit, aLoc, aCf, aCl);
+      if (aGeomC.IsNull())
       {
-        aUc -= 2.0 * M_PI;
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : null curved crease");
       }
-      if (aUc > aUMinCyl + Precision::Angular() && aUc < aUMaxCyl - Precision::Angular()
-          && aT < aBestT)
+      if (!aLoc.IsIdentity())
       {
-        aFound  = true;
-        aBestT  = aT;
-        aBestP  = aPr;
-        aBestUc = aUc;
-        aBestVc = aVc;
+        aGeomC = occ::down_cast<Geom_Curve>(aGeomC->Transformed(aLoc.Transformation()));
+      }
+      const double aParVk =
+        (aGeomC->Value(aCf).SquareDistance(aPVk) <= aGeomC->Value(aCl).SquareDistance(aPVk)) ? aCf
+                                                                                             : aCl;
+      const double aEdgeSign = (std::abs(aParVk - aCf) < std::abs(aParVk - aCl)) ? 1.0 : -1.0;
+      gp_Pnt       aPtTmp;
+      gp_Vec       aTgAtVk;
+      aGeomC->D1(aParVk, aPtTmp, aTgAtVk);
+      if (aTgAtVk.SquareMagnitude() <= Precision::SquareConfusion())
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : degenerate curved crease tangent");
+      }
+      aForwardCrease        = ((aEdgeSign * aTgAtVk).Dot(gp_Vec(aNSupOut)) > 1.e-3);
+      const double aWalkSgn = aForwardCrease ? aEdgeSign : -aEdgeSign;
+      aDirExt               = gp_Dir(aWalkSgn * aTgAtVk);
+
+      double aRangeF = aCf, aRangeL = aCl;
+      if (!aForwardCrease)
+      {
+        const double aStep =
+          aGeomC->IsPeriodic() ? aGeomC->Period() : (4.0 * std::max(aCylSurf->Radius(), aCl - aCf));
+        aRangeF = (aWalkSgn > 0.0) ? aParVk : (aParVk - aStep);
+        aRangeL = (aWalkSgn > 0.0) ? (aParVk + aStep) : aParVk;
+      }
+      occ::handle<GeomAdaptor_Curve>   aHC = new GeomAdaptor_Curve(aGeomC, aRangeF, aRangeL);
+      occ::handle<GeomAdaptor_Surface> aHS = new GeomAdaptor_Surface(aCylSurf);
+      IntCurveSurface_HInter           aInter;
+      aInter.Perform(aHC, aHS);
+      if (!aInter.IsDone() || aInter.NbPoints() < 1)
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : curved crease missed fillet cylinder");
+      }
+      double       aBestDel       = RealLast();
+      double       aBestW         = aParVk;
+      const double aEdgeParamSpan = std::abs(aCl - aCf);
+      for (int r = 1; r <= aInter.NbPoints(); ++r)
+      {
+        const double aW   = aInter.Point(r).W();
+        const double aDel = aWalkSgn * (aW - aParVk);
+        if (aDel <= Precision::PConfusion())
+        {
+          continue;
+        }
+        if (aForwardCrease && aDel >= aEdgeParamSpan - Precision::PConfusion())
+        {
+          continue;
+        }
+        const gp_Pnt aPr = aInter.Point(r).Pnt();
+        if (aPr.Distance(aPVk) <= tolapp3d)
+        {
+          continue;
+        }
+        double aUc = 0.0, aVc = 0.0;
+        ElSLib::CylinderParameters(aCylSurf->Position(), aCylSurf->Radius(), aPr, aUc, aVc);
+        while (aUc < aUMinCyl - M_PI)
+          aUc += 2.0 * M_PI;
+        while (aUc >= aUMinCyl + M_PI)
+          aUc -= 2.0 * M_PI;
+        if (aUc > aUMinCyl + Precision::Angular() && aUc < aUMaxCyl - Precision::Angular()
+            && aDel < aBestDel)
+        {
+          aFound   = true;
+          aBestDel = aDel;
+          aBestW   = aW;
+          aBestP   = aPr;
+          aBestUc  = aUc;
+          aBestVc  = aVc;
+        }
+      }
+      if (aFound && !aForwardCrease)
+      {
+        if (aWalkSgn > 0.0)
+        {
+          aSplitCurves[k] = new Geom_TrimmedCurve(aGeomC, aParVk, aBestW);
+        }
+        else
+        {
+          occ::handle<Geom_Curve> aRev = aGeomC->Reversed();
+          aSplitCurves[k] = new Geom_TrimmedCurve(aRev,
+                                                  aGeomC->ReversedParameter(aParVk),
+                                                  aGeomC->ReversedParameter(aBestW));
+        }
       }
     }
     if (!aFound)
@@ -1765,16 +2064,39 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
   {
     const ChFi3d_EndBoundarySeg& aSegK = aChain.Segments.Value(k + 1);
     const TopoDS_Face&           aFk   = aSegK.AdjFace; // preserves original solid orientation
-    const gp_Pln                 aPlk  = BRepAdaptor_Surface(aFk, false).Plane();
 
     const int aIdxS = (aCliffSide == 2) ? k : (k + 1);
     const int aIdxE = (aCliffSide == 2) ? (k + 1) : k;
 
-    double aUf1 = 0.0, aVf1 = 0.0, aUf2 = 0.0, aVf2 = 0.0;
-    ElSLib::PlaneParameters(aPlk.Position(), aPts[aIdxS], aUf1, aVf1);
-    ElSLib::PlaneParameters(aPlk.Position(), aPts[aIdxE], aUf2, aVf2);
-    const gp_Pnt2d aPfac1(aUf1, aVf1);
-    const gp_Pnt2d aPfac2(aUf2, aVf2);
+    gp_Pnt2d aPfac1, aPfac2;
+    if (!projectPointOnFaceUV(aPts[aIdxS], aFk, aPfac1)
+        || !projectPointOnFaceUV(aPts[aIdxE], aFk, aPfac2))
+    {
+      throw Standard_Failure("PerformCliffMultiFaceEndCorner : failed projecting endpoints onto F_k");
+    }
+    if (!aSegK.IsPlanarAdj)
+    {
+      // Align both endpoints to aSegK.Edge's actual UV chart on aFk so cylinders spanning > pi never flip period.
+      double                    aEf = 0.0, aEl = 0.0;
+      occ::handle<Geom2d_Curve> aEdgePc = BRep_Tool::CurveOnSurface(aSegK.Edge, aFk, aEf, aEl);
+      occ::handle<Geom_Surface> aSurfK  = unwrapFaceSurface(aFk);
+      if (!aEdgePc.IsNull() && !aSurfK.IsNull())
+      {
+        const gp_Pnt2d aEdgeMid = aEdgePc->Value(0.5 * (aEf + aEl));
+        if (aSurfK->IsUPeriodic())
+        {
+          const double aPer = aSurfK->UPeriod();
+          aPfac1.SetX(aPfac1.X() + std::round((aEdgeMid.X() - aPfac1.X()) / aPer) * aPer);
+          aPfac2.SetX(aPfac2.X() + std::round((aEdgeMid.X() - aPfac2.X()) / aPer) * aPer);
+        }
+        if (aSurfK->IsVPeriodic())
+        {
+          const double aPer = aSurfK->VPeriod();
+          aPfac1.SetY(aPfac1.Y() + std::round((aEdgeMid.Y() - aPfac1.Y()) / aPer) * aPer);
+          aPfac2.SetY(aPfac2.Y() + std::round((aEdgeMid.Y() - aPfac2.Y()) / aPer) * aPer);
+        }
+      }
+    }
 
     occ::handle<Geom_Curve>   aCc;
     occ::handle<Geom2d_Curve> aPs, aPc;
@@ -1822,11 +2144,26 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
       occ::handle<BRepAdaptor_Surface> HBs = new BRepAdaptor_Surface(aFk, false);
       double                           uu1 = 0.0, uu2 = 0.0, vv1 = 0.0, vv2 = 0.0;
       ChFi3d_Boite(aPfac1, aPfac2, uu1, uu2, vv1, vv2);
+      if (!aSegK.IsPlanarAdj)
+      {
+        // V2-5: Expand UV box with face's U/V chart bounds so bulging arcs/splines are never clipped.
+        double aFU1 = 0.0, aFU2 = 0.0, aFV1 = 0.0, aFV2 = 0.0;
+        BRepTools::UVBounds(aFk, aFU1, aFU2, aFV1, aFV2);
+        uu1 = std::min(uu1, aFU1);
+        uu2 = std::max(uu2, aFU2);
+        vv1 = std::min(vv1, aFV1);
+        vv2 = std::max(vv2, aFV2);
+      }
       ChFi3d_BoundFac(*HBs, uu1, uu2, vv1, vv2);
 
       if (!ChFi3d_ComputeCurves(HGs, HBs, aPardeb, aParfin, aCc, aPs, aPc, tolapp3d, tol2d, aTolReached))
       {
         throw Standard_Failure("PerformCliffMultiFaceEndCorner : failed computing end-cap curve");
+      }
+      if (!aSegK.IsPlanarAdj)
+      {
+        const gp_Pnt2d aMidRef(0.5 * (aPfac1.X() + aPfac2.X()), 0.5 * (aPfac1.Y() + aPfac2.Y()));
+        alignPCurveToFaceChart(aPc, aFk, aMidRef);
       }
     }
 
@@ -1966,20 +2303,17 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     }
 
     TopoDS_Face aFLowFwd  = aSegLow.AdjFace;
-    TopoDS_Face         aFHighFwd = aSegHigh.AdjFace;
+    TopoDS_Face aFHighFwd = aSegHigh.AdjFace;
     aFLowFwd.Orientation(TopAbs_FORWARD);
     aFHighFwd.Orientation(TopAbs_FORWARD);
-
-    const gp_Pln aPlLow  = BRepAdaptor_Surface(aFLowFwd, false).Plane();
-    const gp_Pln aPlHigh = BRepAdaptor_Surface(aFHighFwd, false).Plane();
 
     const TopAbs_Orientation aOriInLow  = findOriInFaceFwd(aESpFwd, aFLowFwd);
     const TopAbs_Orientation aOriInHigh = findOriInFaceFwd(aESpFwd, aFHighFwd);
     BRepAdaptor_Curve        aBcSp(aESpFwd);
-    const gp_Vec             aDeSp =
-      aBcSp.DN(0.5 * (aBcSp.FirstParameter() + aBcSp.LastParameter()), 1);
+    const double             aParSpMid = 0.5 * (aBcSp.FirstParameter() + aBcSp.LastParameter());
+    const gp_Vec             aDeSp     = aBcSp.DN(aParSpMid, 1);
 
-    // Check 4 VARIANT2 eligibility conditions.
+    // Check 4 VARIANT2 eligibility conditions (straight creases only; curved creases use VARIANT1).
     bool aUseVariant2 = false;
     if (aBcSp.GetType() == GeomAbs_Line && aDeSp.SquareMagnitude() > Precision::SquareConfusion()
         && std::abs(gp_Dir(aDeSp).Dot(aSplitDirs[k])) > 1.0 - 1.e-5)
@@ -2011,25 +2345,53 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
       aUseVariant2 = (aNbAdj == 2 && aHasLow && aHasHigh && aNoExtraEdges);
     }
 
-    const TopoDS_Vertex aVStart = aUseVariant2 ? aVBack : aVk;
-    const gp_Pnt        aPStart = BRep_Tool::Pnt(aVStart);
-    const double        aLSplit = aPStart.Distance(aPts[k]);
-    const gp_Dir        aDirSp(gp_Vec(aPStart, aPts[k]));
-    if (aUseVariant2)
+    const TopoDS_Vertex     aVStart = aUseVariant2 ? aVBack : aVk;
+    const gp_Pnt            aPStart = BRep_Tool::Pnt(aVStart);
+    occ::handle<Geom_Curve> aSpTrim;
+    double                  aSpF = 0.0, aSpL = 0.0;
+    gp_Vec                  aSpTgStart;
+    if (!aSplitCurves[k].IsNull())
     {
-      killEdgeInDS(aESpFwd);
+      // V2-5: Curved crease extension (VARIANT1 from aVk -> aPts[k])
+      aSpTrim = aSplitCurves[k];
+      aSpF    = aSpTrim->FirstParameter();
+      aSpL    = aSpTrim->LastParameter();
+      gp_Pnt aTmpP;
+      aSpTrim->D1(aSpF, aTmpP, aSpTgStart);
+    }
+    else
+    {
+      const double aLSplit = aPStart.Distance(aPts[k]);
+      const gp_Dir aDirSp(gp_Vec(aPStart, aPts[k]));
+      if (aUseVariant2)
+      {
+        killEdgeInDS(aESpFwd);
+      }
+      aSpTrim    = new Geom_TrimmedCurve(new Geom_Line(aPStart, aDirSp), 0.0, aLSplit);
+      aSpF       = 0.0;
+      aSpL       = aLSplit;
+      aSpTgStart = gp_Vec(aDirSp);
+    }
+    const int aISpC = DStr.AddCurve(TopOpeBRepDS_Curve(aSpTrim, tolapp3d));
+
+    gp_Pnt2d aRefLow, aRefHigh;
+    projectPointOnFaceUV(aPts[k], aFLowFwd, aRefLow);
+    projectPointOnFaceUV(aPts[k], aFHighFwd, aRefHigh);
+    occ::handle<Geom2d_Curve> aSp2dLow  = make2dCurveOnFace(aSpTrim, aFLowFwd, aRefLow);
+    occ::handle<Geom2d_Curve> aSp2dHigh = make2dCurveOnFace(aSpTrim, aFHighFwd, aRefHigh);
+    if (aSp2dLow.IsNull() || aSp2dHigh.IsNull())
+    {
+      throw Standard_Failure("PerformCliffMultiFaceEndCorner : failed projecting crease 2d curve");
     }
 
-    occ::handle<Geom_Curve>        aSpLin  = new Geom_Line(aPStart, aDirSp);
-    occ::handle<Geom_TrimmedCurve> aSpTrim = new Geom_TrimmedCurve(aSpLin, 0.0, aLSplit);
-    const int                      aISpC   = DStr.AddCurve(TopOpeBRepDS_Curve(aSpTrim, tolapp3d));
-
-    occ::handle<Geom2d_Curve> aSp2dLow =
-      new Geom2d_TrimmedCurve(makeLine2dOnPlane(aPStart, aDirSp, aPlLow), 0.0, aLSplit);
-    occ::handle<Geom2d_Curve> aSp2dHigh =
-      new Geom2d_TrimmedCurve(makeLine2dOnPlane(aPStart, aDirSp, aPlHigh), 0.0, aLSplit);
-
-    const bool               aSameDir  = (gp_Vec(aDirSp).Dot(aDeSp) > 0.0);
+    // Compare tangent direction of aSpTrim at aVk with aESpFwd at aVk
+    const double aParVkOnSp =
+      (aBcSp.Value(aBcSp.FirstParameter()).SquareDistance(BRep_Tool::Pnt(aVk))
+       <= aBcSp.Value(aBcSp.LastParameter()).SquareDistance(BRep_Tool::Pnt(aVk)))
+        ? aBcSp.FirstParameter()
+        : aBcSp.LastParameter();
+    const gp_Vec             aDeAtVk   = aBcSp.DN(aParVkOnSp, 1);
+    const bool               aSameDir  = (aSpTgStart.Dot(aDeAtVk) > 0.0);
     const TopAbs_Orientation aEtLow    = aSameDir ? aOriInLow : TopAbs::Reverse(aOriInLow);
     const TopAbs_Orientation aEtHigh   = aSameDir ? aOriInHigh : TopAbs::Reverse(aOriInHigh);
     const int                aILowF    = DStr.AddShape(aFLowFwd);
@@ -2040,9 +2402,9 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     DStr.ChangeShapeInterferences(aIHighF).Append(
       ChFi3d_FilCurveInDS(aISpC, aIHighF, aSp2dHigh, aEtHigh));
     DStr.ChangeCurveInterferences(aISpC).Append(
-      ChFi3d_FilVertexInDS(TopAbs_FORWARD, aISpC, DStr.AddShape(aVStart), 0.0));
+      ChFi3d_FilVertexInDS(TopAbs_FORWARD, aISpC, DStr.AddShape(aVStart), aSpF));
     DStr.ChangeCurveInterferences(aISpC).Append(
-      ChFi3d_FilPointInDS(TopAbs_REVERSED, aISpC, aIPs[k], aLSplit, false));
+      ChFi3d_FilPointInDS(TopAbs_REVERSED, aISpC, aIPs[k], aSpL, false));
   }
 
   // 6. Emit base seam zob3d (F_0 intersect F_opp) for OnSame (with outer-edge overlap split).
@@ -2064,13 +2426,91 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
       }
     }
 
-    const gp_Pnt aPVtx   = BRep_Tool::Pnt(Vtx);
-    const double aLZob   = aPVtx.Distance(aPts[0]);
-    const gp_Dir aDirZob = gp_Dir(gp_Vec(aPVtx, aPts[0]));
-    occ::handle<Geom_Curve>   aZobLine  = new Geom_Line(aPVtx, aDirZob);
-    const gp_Pln              aPlOpp    = BRepAdaptor_Surface(aFOppFwd, false).Plane();
-    occ::handle<Geom2d_Curve> aZob2dF0  = makeLine2dOnPlane(aPVtx, aDirZob, aPl0);
-    occ::handle<Geom2d_Curve> aZob2dOpp = makeLine2dOnPlane(aPVtx, aDirZob, aPlOpp);
+    const gp_Pnt            aPVtx = BRep_Tool::Pnt(Vtx);
+    BRepAdaptor_Curve       aBcArcBase(aArcOppBase);
+    occ::handle<Geom_Curve> aCurvFull;
+    double                  aZobF = 0.0, aZobL = 0.0;
+    if (aBcArcBase.GetType() == GeomAbs_Line)
+    {
+      const double aLZob   = aPVtx.Distance(aPts[0]);
+      const gp_Dir aDirZob = gp_Dir(gp_Vec(aPVtx, aPts[0]));
+      aCurvFull            = new Geom_TrimmedCurve(new Geom_Line(aPVtx, aDirZob), 0.0, aLZob);
+      aZobF                = 0.0;
+      aZobL                = aLZob;
+    }
+    else
+    {
+      // V2-5: Curved base seam (e.g. vertical cylinder X-Y circular arc on F_base).
+      double                  aAf = 0.0, aAl = 0.0;
+      TopLoc_Location         aLocA;
+      occ::handle<Geom_Curve> aBaseC = BRep_Tool::Curve(aArcOppBase, aLocA, aAf, aAl);
+      if (aBaseC.IsNull())
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : null curved base seam");
+      }
+      if (!aLocA.IsIdentity())
+      {
+        aBaseC = occ::down_cast<Geom_Curve>(aBaseC->Transformed(aLocA.Transformation()));
+      }
+      const double aParVtx =
+        (aBaseC->Value(aAf).SquareDistance(aPVtx) <= aBaseC->Value(aAl).SquareDistance(aPVtx)) ? aAf
+                                                                                               : aAl;
+      // Forward outgoing extension leaves aArcOppBase past Vtx
+      const double aWalkSgn = (std::abs(aParVtx - aAl) < std::abs(aParVtx - aAf)) ? 1.0 : -1.0;
+      double       aParP0   = aParVtx;
+      if (aBcArcBase.GetType() == GeomAbs_Circle)
+      {
+        aParP0 = ElCLib::Parameter(aBcArcBase.Circle(), aPts[0]);
+      }
+      else if (aBcArcBase.GetType() == GeomAbs_Ellipse)
+      {
+        aParP0 = ElCLib::Parameter(aBcArcBase.Ellipse(), aPts[0]);
+      }
+      else
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : unsupported curved base seam type");
+      }
+      const double aPer = aBaseC->Period();
+      if (aWalkSgn > 0.0)
+      {
+        while (aParP0 <= aParVtx + Precision::PConfusion())
+        {
+          aParP0 += aPer;
+        }
+        while (aParP0 > aParVtx + aPer)
+        {
+          aParP0 -= aPer;
+        }
+        aCurvFull = new Geom_TrimmedCurve(aBaseC, aParVtx, aParP0);
+      }
+      else
+      {
+        while (aParP0 >= aParVtx - Precision::PConfusion())
+        {
+          aParP0 -= aPer;
+        }
+        while (aParP0 < aParVtx - aPer)
+        {
+          aParP0 += aPer;
+        }
+        occ::handle<Geom_Curve> aRevC = aBaseC->Reversed();
+        aCurvFull                     = new Geom_TrimmedCurve(aRevC,
+                                          aBaseC->ReversedParameter(aParVtx),
+                                          aBaseC->ReversedParameter(aParP0));
+      }
+      aZobF = aCurvFull->FirstParameter();
+      aZobL = aCurvFull->LastParameter();
+    }
+
+    gp_Pnt2d aRefF0, aRefOpp;
+    projectPointOnFaceUV(aPts[0], aF0Fwd, aRefF0);
+    projectPointOnFaceUV(aPts[0], aFOppFwd, aRefOpp);
+    occ::handle<Geom2d_Curve> aZob2dF0  = make2dCurveOnFace(aCurvFull, aF0Fwd, aRefF0);
+    occ::handle<Geom2d_Curve> aZob2dOpp = make2dCurveOnFace(aCurvFull, aFOppFwd, aRefOpp);
+    if (aZob2dF0.IsNull() || aZob2dOpp.IsNull())
+    {
+      throw Standard_Failure("PerformCliffMultiFaceEndCorner : failed projecting base seam 2d curve");
+    }
 
     const TopAbs_Orientation aEtF0  = TopAbs::Reverse(TopAbs::Compose(aOVtx, aOArcF0));
     const TopAbs_Orientation aEtOpp = TopAbs::Reverse(TopAbs::Compose(aOVtx, aOArcOpp));
@@ -2078,16 +2518,13 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     const int                aIOpp  = DStr.AddShape(aFOppFwd);
     const int                aIVtx  = DStr.AddShape(Vtx);
 
-    occ::handle<Geom_TrimmedCurve> aCurvFull = new Geom_TrimmedCurve(aZobLine, 0.0, aLZob);
-    const int                      aIzob     = DStr.AddCurve(TopOpeBRepDS_Curve(aCurvFull, tolapp3d));
-    DStr.ChangeShapeInterferences(aIF0).Append(
-      ChFi3d_FilCurveInDS(aIzob, aIF0, new Geom2d_TrimmedCurve(aZob2dF0, 0.0, aLZob), aEtF0));
-    DStr.ChangeShapeInterferences(aIOpp).Append(
-      ChFi3d_FilCurveInDS(aIzob, aIOpp, new Geom2d_TrimmedCurve(aZob2dOpp, 0.0, aLZob), aEtOpp));
+    const int aIzob = DStr.AddCurve(TopOpeBRepDS_Curve(aCurvFull, tolapp3d));
+    DStr.ChangeShapeInterferences(aIF0).Append(ChFi3d_FilCurveInDS(aIzob, aIF0, aZob2dF0, aEtF0));
+    DStr.ChangeShapeInterferences(aIOpp).Append(ChFi3d_FilCurveInDS(aIzob, aIOpp, aZob2dOpp, aEtOpp));
     DStr.ChangeCurveInterferences(aIzob).Append(
-      ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIzob, aIVtx, 0.0));
+      ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIzob, aIVtx, aZobF));
     DStr.ChangeCurveInterferences(aIzob).Append(
-      ChFi3d_FilPointInDS(TopAbs_REVERSED, aIzob, aIPs[0], aLZob, aIsVtx[0]));
+      ChFi3d_FilPointInDS(TopAbs_REVERSED, aIzob, aIPs[0], aZobL, aIsVtx[0]));
   }
 
   return true;

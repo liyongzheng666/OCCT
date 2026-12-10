@@ -3730,7 +3730,7 @@ bool ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(ChFi3d_Builder& theB
       auto clipByConvexChain = [&](const ChFi3d_EndBoundaryChain& theCh,
                                    const bool                     theIsFirst) -> bool {
         if (!theCh.IsValid || theCh.HasConcaveSeg
-            || (!theCh.IsSlanted && theCh.Segments.Length() < 2))
+            || (!theCh.IsSlanted && !theCh.HasCurvedSeg && theCh.Segments.Length() < 2))
         {
           return true;
         }
@@ -3742,52 +3742,193 @@ bool ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(ChFi3d_Builder& theB
           4.0 * std::max({aX2 - aX1, aY2 - aY1, aZ2 - aZ1, aR, aSpanLen, 10.0});
 
         const int aNSeg = theCh.Segments.Length();
-        if (aNSeg >= 2)
+        if (aNSeg >= 2 || theCh.HasCurvedSeg)
         {
           bool aAllExtruded = true;
+          bool aAllPlanar   = true;
           for (int k = 1; k <= aNSeg; ++k)
           {
             const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
-            if (!aSeg.IsPlanarAdj || aSeg.AdjFace.IsNull())
+            if (aSeg.AdjFace.IsNull())
             {
               return false;
             }
-            const gp_Pln aPlW = BRepAdaptor_Surface(aSeg.AdjFace, false).Plane();
-            if (std::abs(aPlW.Axis().Direction().Dot(aNFrontF)) >= 1.e-4)
+            if (!aSeg.IsPlanarAdj)
             {
-              aAllExtruded = false;
+              aAllPlanar = false;
+              if (!aSeg.IsPerpToSupport)
+              {
+                aAllExtruded = false;
+              }
+            }
+            else
+            {
+              const gp_Pln aPlW = BRepAdaptor_Surface(aSeg.AdjFace, false).Plane();
+              if (std::abs(aPlW.Axis().Direction().Dot(aNFrontF)) >= 1.e-4)
+              {
+                aAllExtruded = false;
+              }
             }
           }
 
           if (aAllExtruded)
           {
-            // Exact single-solid 2D exterior polygon prism extruded along aNFrontF.
-            // Handles arbitrary concave kinks (e.g. N1) and non-monotone zigzags/hourglasses/barrels!
+            // Exact single-solid 2D exterior profile prism extruded along aNFrontF.
+            // Handles arbitrary planar kinks (V2-2) AND curved extruded walls (V2-5)!
             const double aUOut = theIsFirst ? (std::min(theCh.UMin, aUStart) - aBig)
                                             : (std::max(theCh.UMax, aUEnd) + aBig);
+            const gp_Vec aShiftVec = -0.25 * aBig * gp_Vec(aNFrontF);
             auto ptFront = [&](const double theU, const double theD) -> gp_Pnt {
               return aP.SpinePStart.Translated(theU * gp_Vec(aP.CylAxis) + theD * gp_Vec(aVtSupF)
-                                               - 0.25 * aBig * gp_Vec(aNFrontF));
+                                               + aShiftVec);
             };
             const ChFi3d_EndBoundarySeg& aFirstSeg = theCh.Segments.Value(1);
             const ChFi3d_EndBoundarySeg& aLastSeg  = theCh.Segments.Value(aNSeg);
-            BRepBuilderAPI_MakePolygon   aExclPoly;
-            aExclPoly.Add(ptFront(aUOut, -0.25 * aBig));
-            aExclPoly.Add(ptFront(aFirstSeg.U0, -0.25 * aBig));
-            aExclPoly.Add(ptFront(aFirstSeg.U0, aFirstSeg.D0));
-            for (int k = 1; k <= aNSeg; ++k)
+
+            TopoDS_Wire aExclWire;
+            if (!theCh.HasCurvedSeg)
             {
-              const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
-              aExclPoly.Add(ptFront(aSeg.U1, aSeg.D1));
+              BRepBuilderAPI_MakePolygon aExclPoly;
+              aExclPoly.Add(ptFront(aUOut, -0.25 * aBig));
+              aExclPoly.Add(ptFront(aFirstSeg.U0, -0.25 * aBig));
+              aExclPoly.Add(ptFront(aFirstSeg.U0, aFirstSeg.D0));
+              for (int k = 1; k <= aNSeg; ++k)
+              {
+                const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
+                aExclPoly.Add(ptFront(aSeg.U1, aSeg.D1));
+              }
+              aExclPoly.Add(ptFront(aLastSeg.U1, aLastSeg.D1 + 0.25 * aBig));
+              aExclPoly.Add(ptFront(aUOut, aLastSeg.D1 + 0.25 * aBig));
+              aExclPoly.Close();
+              if (!aExclPoly.IsDone())
+              {
+                return false;
+              }
+              aExclWire = aExclPoly.Wire();
             }
-            aExclPoly.Add(ptFront(aLastSeg.U1, aLastSeg.D1 + 0.25 * aBig));
-            aExclPoly.Add(ptFront(aUOut, aLastSeg.D1 + 0.25 * aBig));
-            aExclPoly.Close();
-            if (!aExclPoly.IsDone())
+            else
             {
-              return false;
+              gp_Trsf aShiftTrsf;
+              aShiftTrsf.SetTranslation(aShiftVec);
+              std::vector<TopoDS_Edge> aChainEdges;
+              for (int k = 1; k <= aNSeg; ++k)
+              {
+                const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
+                const gp_Pnt aP0 = ptFront(aSeg.U0, aSeg.D0);
+                const gp_Pnt aP1 = ptFront(aSeg.U1, aSeg.D1);
+                if (aSeg.IsLine)
+                {
+                  BRepBuilderAPI_MakeEdge aME(aP0, aP1);
+                  if (!aME.IsDone())
+                  {
+                    return false;
+                  }
+                  aChainEdges.push_back(aME.Edge());
+                }
+                else
+                {
+                  TopLoc_Location    aLoc;
+                  double             aCF = 0.0, aCL = 0.0;
+                  Handle(Geom_Curve) aC3d = BRep_Tool::Curve(aSeg.Edge, aLoc, aCF, aCL);
+                  if (aC3d.IsNull())
+                  {
+                    return false;
+                  }
+                  if (!aLoc.IsIdentity())
+                  {
+                    aC3d = Handle(Geom_Curve)::DownCast(aC3d->Transformed(aLoc.Transformation()));
+                  }
+                  auto findParamAtD = [&](const double theTargetD) -> double {
+                    const double aD0 =
+                      gp_Vec(aP.SpinePStart, aC3d->Value(aCF)).Dot(gp_Vec(aVtSupF));
+                    const double aD1 =
+                      gp_Vec(aP.SpinePStart, aC3d->Value(aCL)).Dot(gp_Vec(aVtSupF));
+                    if (std::abs(aD0 - theTargetD) <= 1.e-6)
+                    {
+                      return aCF;
+                    }
+                    if (std::abs(aD1 - theTargetD) <= 1.e-6)
+                    {
+                      return aCL;
+                    }
+                    double     aT0  = aCF;
+                    double     aT1  = aCL;
+                    const bool aInc = (aD1 >= aD0);
+                    for (int aIt = 0; aIt < 50; ++aIt)
+                    {
+                      const double aTm = 0.5 * (aT0 + aT1);
+                      const double aDm =
+                        gp_Vec(aP.SpinePStart, aC3d->Value(aTm)).Dot(gp_Vec(aVtSupF));
+                      if ((aDm < theTargetD) == aInc)
+                      {
+                        aT0 = aTm;
+                      }
+                      else
+                      {
+                        aT1 = aTm;
+                      }
+                    }
+                    return 0.5 * (aT0 + aT1);
+                  };
+                  const double aTa = findParamAtD(aSeg.D0);
+                  const double aTb = findParamAtD(aSeg.D1);
+                  const double aLo = std::max(aCF, std::min(aTa, aTb));
+                  const double aHi = std::min(aCL, std::max(aTa, aTb));
+                  if (aHi <= aLo + 1.e-12)
+                  {
+                    return false;
+                  }
+                  BRepBuilderAPI_MakeEdge aME(aC3d, aLo, aHi);
+                  if (!aME.IsDone())
+                  {
+                    return false;
+                  }
+                  TopoDS_Edge aShiftedE =
+                    TopoDS::Edge(BRepBuilderAPI_Transform(aME.Edge(), aShiftTrsf, true).Shape());
+                  TopoDS_Vertex aVF, aVL;
+                  TopExp::Vertices(aShiftedE, aVF, aVL, true);
+                  const gp_Pnt aPF = BRep_Tool::Pnt(aVF);
+                  const gp_Pnt aPL = BRep_Tool::Pnt(aVL);
+                  if (aPF.SquareDistance(aP1) + aPL.SquareDistance(aP0)
+                      < aPF.SquareDistance(aP0) + aPL.SquareDistance(aP1))
+                  {
+                    aShiftedE.Reverse();
+                  }
+                  aChainEdges.push_back(aShiftedE);
+                }
+              }
+              if (aChainEdges.empty())
+              {
+                return false;
+              }
+              TopoDS_Vertex aVF0, aVL0, aVFn, aVLn;
+              TopExp::Vertices(aChainEdges.front(), aVF0, aVL0, true);
+              TopExp::Vertices(aChainEdges.back(), aVFn, aVLn, true);
+              const gp_Pnt aChainStart = BRep_Tool::Pnt(aVF0);
+              const gp_Pnt aChainEnd   = BRep_Tool::Pnt(aVLn);
+              const gp_Pnt aP0Bot      = aChainStart.Translated((-0.25 * aBig - aFirstSeg.D0) * gp_Vec(aVtSupF));
+              const gp_Pnt aPOutBot    = ptFront(aUOut, -0.25 * aBig);
+              const gp_Pnt aPLastTop   = aChainEnd.Translated(0.25 * aBig * gp_Vec(aVtSupF));
+              const gp_Pnt aPOutTop    = ptFront(aUOut, aLastSeg.D1 + 0.25 * aBig);
+
+              BRepBuilderAPI_MakeWire aMW;
+              aMW.Add(BRepBuilderAPI_MakeEdge(aPOutBot, aP0Bot).Edge());
+              aMW.Add(BRepBuilderAPI_MakeEdge(aP0Bot, aChainStart).Edge());
+              for (const TopoDS_Edge& aCE : aChainEdges)
+              {
+                aMW.Add(aCE);
+              }
+              aMW.Add(BRepBuilderAPI_MakeEdge(aChainEnd, aPLastTop).Edge());
+              aMW.Add(BRepBuilderAPI_MakeEdge(aPLastTop, aPOutTop).Edge());
+              aMW.Add(BRepBuilderAPI_MakeEdge(aPOutTop, aPOutBot).Edge());
+              if (!aMW.IsDone())
+              {
+                return false;
+              }
+              aExclWire = aMW.Wire();
             }
-            BRepBuilderAPI_MakeFace aFExcl(aExclPoly.Wire(), true);
+
+            BRepBuilderAPI_MakeFace aFExcl(aExclWire, true);
             if (!aFExcl.IsDone())
             {
               return false;
@@ -3806,6 +3947,11 @@ bool ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(ChFi3d_Builder& theB
             }
             aWedge = aCutW.Shape();
             return true;
+          }
+
+          if (!aAllPlanar)
+          {
+            return false; // Non-extruded curved opposite wall cannot use planar half-spaces
           }
 
           // 3D Y-skewed multi-face opposite chain: allow half-space intersection ONLY if strictly convex.
