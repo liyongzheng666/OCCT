@@ -3612,3 +3612,143 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffV22_NonMonotoneZigzagAndHourglass)
   runExpectRefuse("V22_G6_ShallowConcave_OutwardBarrel_Refuse", aSG6);
 }
 
+TEST(BRepFilletAPI_MakeFilletTest, CliffV23_SlantedOverhangAndCantilever)
+{
+  auto makePolyExtrude =
+    [](const std::vector<std::pair<double, double>>& theXZ, double theY0, double theY1) {
+      BRepBuilderAPI_MakePolygon aPoly;
+      for (const auto& aPt : theXZ)
+      {
+        aPoly.Add(gp_Pnt(aPt.first, theY0, aPt.second));
+      }
+      aPoly.Close();
+      return BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aPoly.Wire()).Face(),
+                                   gp_Vec(0.0, theY1 - theY0, 0.0))
+        .Shape();
+    };
+
+  auto unify = [](const TopoDS_Shape& theS) {
+    ShapeUpgrade_UnifySameDomain aUni(theS, true, true, false);
+    aUni.Build();
+    return aUni.Shape();
+  };
+
+  auto findSpineY0Z0 = [](const TopoDS_Shape& theS) -> TopoDS_Edge {
+    TopoDS_Edge aBest;
+    double      aBestLen = -1.0;
+    for (TopExp_Explorer aEx(theS, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge aE  = TopoDS::Edge(aEx.Current());
+      const gp_Pnt      aP0 = BRep_Tool::Pnt(TopExp::FirstVertex(aE));
+      const gp_Pnt      aP1 = BRep_Tool::Pnt(TopExp::LastVertex(aE));
+      if (std::abs(aP0.Y()) < 1.e-2 && std::abs(aP1.Y()) < 1.e-2 && std::abs(aP0.Z()) < 1.e-2
+          && std::abs(aP1.Z()) < 1.e-2)
+      {
+        const double aLen = aP0.Distance(aP1);
+        if (aLen > aBestLen)
+        {
+          aBestLen = aLen;
+          aBest    = aE;
+        }
+      }
+    }
+    return aBest;
+  };
+
+  const TopoDS_Shape aSlab = BRepPrimAPI_MakeBox(gp_Pnt(-50.0, -40.0, -12.0), 130.0, 110.0, 12.0).Shape();
+
+  auto runExpectOk = [&](const char*         theName,
+                         const TopoDS_Shape& theBase,
+                         double              theR,
+                         int                 theExpFaces,
+                         double              theExpDVol) {
+    const TopoDS_Edge aSp = findSpineY0Z0(theBase);
+    ASSERT_FALSE(aSp.IsNull()) << theName;
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(theBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFil(theBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(theR, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone()) << theName;
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid()) << theName;
+    EXPECT_TRUE(checkBopValid(aFil.Shape())) << theName;
+    if (theExpFaces > 0)
+    {
+      EXPECT_EQ(countFaces(aFil.Shape()), theExpFaces) << theName;
+    }
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), theExpDVol, 0.25) << theName;
+  };
+
+  auto runExpectRefuse = [&](const char* theName, const TopoDS_Shape& theBase, double theR) {
+    const TopoDS_Edge aSp = findSpineY0Z0(theBase);
+    ASSERT_FALSE(aSp.IsNull()) << theName;
+    BRepFilletAPI_MakeFillet aFil(theBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(theR, aSp);
+    aFil.Build();
+    EXPECT_FALSE(aFil.IsDone()) << theName << " should cleanly refuse";
+  };
+
+  // V23_01: Outward cantilever ear (N11c / SW 2026 ground truth: F=13, exact dVol=17913.315)
+  const TopoDS_Shape aS01 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makePolyExtrude({{0, 0}, {40, 0}, {40, 40}, {-15, 40}, {-15, 15}, {4, 15}}, -30.0, 0.0))
+      .Shape());
+  runExpectOk("V23_01_CantileverEar_SW", aS01, 45.0, 13, 17913.315);
+
+  // V23_02: Inward slanted low shoulder (SW 2026 ground truth: F=13, exact dVol=14593.330)
+  const TopoDS_Shape aS02 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makePolyExtrude({{0, 0}, {40, 0}, {40, 40}, {18, 40}, {18, 15}, {4, 15}}, -30.0, 0.0))
+      .Shape());
+  runExpectOk("V23_02_SlantedLowShoulder_Inward_SW", aS02, 45.0, 13, 14593.330);
+
+  // V23_03: Outward slanted low shoulder (SW 2026 ground truth: F=13, exact dVol=15621.614)
+  const TopoDS_Shape aS03 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makePolyExtrude({{0, 0}, {40, 0}, {40, 40}, {18, 40}, {18, 15}, {-4, 15}}, -30.0, 0.0))
+      .Shape());
+  runExpectOk("V23_03_SlantedLowShoulder_Outward_SW", aS03, 45.0, 13, 15621.614);
+
+  // V23_04: Vertical cantilever ear (SW 2026 ground truth: F=13, exact dVol=18427.457)
+  const TopoDS_Shape aS04 = unify(
+    BRepAlgoAPI_Fuse(aSlab,
+                     makePolyExtrude({{0, 0}, {40, 0}, {40, 40}, {-15, 40}, {-15, 15}, {0, 15}}, -30.0, 0.0))
+      .Shape());
+  runExpectOk("V23_04_CantileverEar_Vert_SW", aS04, 45.0, 13, 18427.457);
+
+  // V23_12: Partial-top unclamped (R=35 < H=40, IsFullAtEnd=false)
+  runExpectOk("V23_12_PartialTop_Unclamped_R35", aS02, 35.0, 14, 9456.950);
+
+  // V23_14: Double opposing horizontal steps (outward ear at z=5 + inward shoulder at z=15)
+  const TopoDS_Shape aS14 = unify(
+    BRepAlgoAPI_Fuse(
+      aSlab,
+      makePolyExtrude({{0, 0}, {40, 0}, {40, 40}, {18, 40}, {18, 15}, {-5, 15}, {-5, 5}, {4, 5}},
+                      -30.0,
+                      0.0))
+      .Shape());
+  runExpectOk("V23_14_DoubleOpposingSteps_OutIn", aS14, 45.0, 15, 15667.893);
+
+  // Guardrails: V23_G2 (inverted hook), V23_G7 (grazing 2 deg upper riser), V23_G8 (R=200 exceeds slab)
+  const TopoDS_Shape aSG2 = unify(
+    BRepAlgoAPI_Fuse(
+      aSlab,
+      makePolyExtrude({{0, 0}, {40, 0}, {40, 40}, {-15, 40}, {-15, 8}, {-5, 8}, {-5, 18}, {4, 18}},
+                      -30.0,
+                      0.0))
+      .Shape());
+  runExpectRefuse("V23_G2_InvertedHookLedge", aSG2, 45.0);
+
+  const TopoDS_Shape aSG7 = unify(
+    BRepAlgoAPI_Fuse(
+      aSlab,
+      makePolyExtrude({{0, 0}, {40, 0}, {40, 40}, {19, 40}, {10, 39.7}, {10, 15}, {4, 15}}, -30.0, 0.0))
+      .Shape());
+  runExpectRefuse("V23_G7_GrazingUpperRiser_2deg", aSG7, 45.0);
+
+  runExpectRefuse("V23_G8_RadiusTooLargeForSlab", aS01, 200.0);
+}

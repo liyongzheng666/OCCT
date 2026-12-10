@@ -1725,10 +1725,20 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
   theStripe->SetIndexPoint(aIPs[aN], theIsFirst, aCliffSide);
 
   // Verify strict u_cyl monotonicity across P[0..N] to prevent bow-tie / self-intersecting wires.
+  // V2-3 horizontal step segments lie on a constant-u generator (du == 0, non-zero dv).
   const double aSignCyl = (aCliffSide == 2) ? 1.0 : -1.0;
   for (int k = 0; k < aN; ++k)
   {
-    if (aSignCyl * (aUVCyl[k + 1].X() - aUVCyl[k].X()) <= 1.e-4)
+    const ChFi3d_EndBoundarySeg& aSegK = aChain.Segments.Value(k + 1);
+    if (aSegK.IsHorizontalStep)
+    {
+      if (std::abs(aUVCyl[k + 1].X() - aUVCyl[k].X()) > 1.e-3
+          || std::abs(aUVCyl[k + 1].Y() - aUVCyl[k].Y()) <= tolapp3d)
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : invalid horizontal step generator");
+      }
+    }
+    else if (aSignCyl * (aUVCyl[k + 1].X() - aUVCyl[k].X()) <= 1.e-4)
     {
       throw Standard_Failure("PerformCliffMultiFaceEndCorner : non-monotone u_cyl crease order");
     }
@@ -1770,24 +1780,54 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     occ::handle<Geom2d_Curve> aPs, aPc;
     double                    aTolReached = tolapp3d;
 
-    NCollection_Array1<double> aPardeb(1, 4), aParfin(1, 4);
-    aPardeb(1) = aUVCyl[aIdxS].X();
-    aPardeb(2) = aUVCyl[aIdxS].Y();
-    aPardeb(3) = aPfac1.X();
-    aPardeb(4) = aPfac1.Y();
-    aParfin(1) = aUVCyl[aIdxE].X();
-    aParfin(2) = aUVCyl[aIdxE].Y();
-    aParfin(3) = aPfac2.X();
-    aParfin(4) = aPfac2.Y();
-
-    occ::handle<BRepAdaptor_Surface> HBs = new BRepAdaptor_Surface(aFk, false);
-    double                           uu1 = 0.0, uu2 = 0.0, vv1 = 0.0, vv2 = 0.0;
-    ChFi3d_Boite(aPfac1, aPfac2, uu1, uu2, vv1, vv2);
-    ChFi3d_BoundFac(*HBs, uu1, uu2, vv1, vv2);
-
-    if (!ChFi3d_ComputeCurves(HGs, HBs, aPardeb, aParfin, aCc, aPs, aPc, tolapp3d, tol2d, aTolReached))
+    if (aSegK.IsHorizontalStep)
     {
-      throw Standard_Failure("PerformCliffMultiFaceEndCorner : failed computing end-cap curve");
+      // V2-3: Exact analytic constant-u cylinder generator on spine-parallel step plane F_k.
+      const gp_Vec aV3d(aPts[aIdxS], aPts[aIdxE]);
+      const double aLen3d = aV3d.Magnitude();
+      if (aLen3d <= Precision::Confusion())
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : degenerate horizontal step segment");
+      }
+      aCc = new Geom_TrimmedCurve(new Geom_Line(aPts[aIdxS], gp_Dir(aV3d)), 0.0, aLen3d);
+
+      const gp_Pnt2d aUVs(aUVCyl[aIdxS].X(), aUVCyl[aIdxS].Y());
+      const gp_Pnt2d aUVe(aUVCyl[aIdxS].X(), aUVCyl[aIdxE].Y());
+      const gp_Vec2d aV2s(aUVs, aUVe);
+      if (aV2s.Magnitude() <= Precision::PConfusion())
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : degenerate horizontal step 2d cyl");
+      }
+      aPs = new Geom2d_TrimmedCurve(new Geom2d_Line(aUVs, gp_Dir2d(aV2s)), 0.0, aV2s.Magnitude());
+
+      const gp_Vec2d aV2c(aPfac1, aPfac2);
+      if (aV2c.Magnitude() <= Precision::PConfusion())
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : degenerate horizontal step 2d plane");
+      }
+      aPc = new Geom2d_TrimmedCurve(new Geom2d_Line(aPfac1, gp_Dir2d(aV2c)), 0.0, aV2c.Magnitude());
+    }
+    else
+    {
+      NCollection_Array1<double> aPardeb(1, 4), aParfin(1, 4);
+      aPardeb(1) = aUVCyl[aIdxS].X();
+      aPardeb(2) = aUVCyl[aIdxS].Y();
+      aPardeb(3) = aPfac1.X();
+      aPardeb(4) = aPfac1.Y();
+      aParfin(1) = aUVCyl[aIdxE].X();
+      aParfin(2) = aUVCyl[aIdxE].Y();
+      aParfin(3) = aPfac2.X();
+      aParfin(4) = aPfac2.Y();
+
+      occ::handle<BRepAdaptor_Surface> HBs = new BRepAdaptor_Surface(aFk, false);
+      double                           uu1 = 0.0, uu2 = 0.0, vv1 = 0.0, vv2 = 0.0;
+      ChFi3d_Boite(aPfac1, aPfac2, uu1, uu2, vv1, vv2);
+      ChFi3d_BoundFac(*HBs, uu1, uu2, vv1, vv2);
+
+      if (!ChFi3d_ComputeCurves(HGs, HBs, aPardeb, aParfin, aCc, aPs, aPc, tolapp3d, tol2d, aTolReached))
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : failed computing end-cap curve");
+      }
     }
 
     if (!aIsVtx[aIdxS])

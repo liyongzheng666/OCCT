@@ -192,7 +192,8 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
                                       const bool         theIsFirst,
                                       const double       theParTol,
                                       const double       theBandTol,
-                                      const double       theTol3d)
+                                      const double       theTol3d,
+                                      const bool         theAllowInwardStep = false)
 {
   ChFi3d_EndBoundaryChain aChain;
   if (theOuterWire.IsNull() || theVStart.IsNull() || theSpineEdge.IsNull())
@@ -330,9 +331,23 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
       }
     }
 
-    // Require strict upward climb in d along the end-boundary chain.
-    if (aD1 <= aD0 + theParTol || aMinSlopeD <= 1.e-3)
+    // V2-3: Handle spine-parallel horizontal step edges (outward cantilever ledges in Pass 1 & 2,
+    // inward low shoulders in Pass 2 when theAllowInwardStep == true).
+    const bool aIsHorizCand =
+      (aBC.GetType() == GeomAbs_Line && (aDMax - aDMin) <= theParTol && aDMin > theBandTol);
+    bool aIsHorizStep = false;
+    if (aIsHorizCand)
     {
+      if (aChain.Segments.IsEmpty() || aChain.Segments.Last().IsHorizontalStep
+          || aDMax >= theMaxSearchD - theParTol)
+      {
+        break;
+      }
+      aIsHorizStep = true;
+    }
+    else if (aD1 <= aD0 + theParTol || aMinSlopeD <= 1.e-3)
+    {
+      // Require strict upward climb in d for non-horizontal segments.
       break;
     }
 
@@ -373,10 +388,35 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
       }
     }
 
-    // End-boundary analogue of Guardrail 2: interior of support face must lie on +u (First) or -u (Last).
-    if (aVIntoSup.Dot(aSignU * gp_Vec(theAxis)) <= 1.e-3)
+    if (aIsHorizStep)
     {
-      break;
+      // Horizontal step must have a planar, convex receding, spine-parallel adjacent wall face.
+      if (aFOuter.IsNull() || !aIsConvex
+          || BRepAdaptor_Surface(aFOuter, false).GetType() != GeomAbs_Plane)
+      {
+        break;
+      }
+      const gp_Pln aPlAdjH = BRepAdaptor_Surface(aFOuter, false).Plane();
+      if (std::abs(aPlAdjH.Axis().Direction().Dot(theAxis)) > 1.e-4)
+      {
+        break;
+      }
+      const double aDotVt         = aVIntoSup.Dot(gp_Vec(theVt));
+      const double aDuSigned      = aSignU * (aU1 - aU0);
+      const bool   aIsOutwardLedge = (aDotVt > 1.e-3 && aDuSigned < -theParTol);
+      const bool   aIsInwardLedge  = (theAllowInwardStep && aDotVt < -1.e-3 && aDuSigned > theParTol);
+      if (!aIsOutwardLedge && !aIsInwardLedge)
+      {
+        break;
+      }
+    }
+    else
+    {
+      // End-boundary analogue of Guardrail 2: interior of support face must lie on +u (First) or -u (Last).
+      if (aVIntoSup.Dot(aSignU * gp_Vec(theAxis)) <= 1.e-3)
+      {
+        break;
+      }
     }
 
     ChFi3d_EndBoundarySeg aSeg;
@@ -390,6 +430,7 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
     aSeg.D1               = aD1;
     aSeg.IsLine           = (aBC.GetType() == GeomAbs_Line);
     aSeg.IsConvex         = aIsConvex;
+    aSeg.IsHorizontalStep = aIsHorizStep;
     aSeg.IsPlanarAdj = (!aFOuter.IsNull() && BRepAdaptor_Surface(aFOuter, false).GetType() == GeomAbs_Plane);
     if (aSeg.IsPlanarAdj)
     {
@@ -1450,8 +1491,89 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   thePlan.EndChainLast =
     clipEndChainToDist(aRawEndLast[aChosen], aDContact, aSpineLen, false, aSpanTol);
 
+  // V2-3 Pass 2: If a slanted or multi-segment end chain stopped early at an inward low shoulder
+  // below aDContact, re-trace with theAllowInwardStep = true so the horizontal ledge + upper riser
+  // become part of the unified multi-face end chain (leaves straight vertical low shoulders in G0-G7/N8 untouched).
+  {
+    const TopoDS_Wire aOWChosen      = BRepTools::OuterWire(aFaces[aChosen]);
+    const gp_Dir      aNsolidChosen  = computePlanarSolidNormal(aPlanes[aChosen], aFaces[aChosen]);
+    if (aAtFirstBp && thePlan.EndChainFirst.IsValid && !thePlan.EndChainFirst.ReachesContact
+        && (thePlan.EndChainFirst.IsSlanted || thePlan.EndChainFirst.Segments.Length() >= 2))
+    {
+      const ChFi3d_EndBoundaryChain aRaw2 = traceEndChain(aOWChosen,
+                                                          aFaces[aChosen],
+                                                          aSpineEdgeBp,
+                                                          aVFirstBp,
+                                                          aVLastBp,
+                                                          aPv,
+                                                          aAxis,
+                                                          aTrans[aChosen],
+                                                          aNsolidChosen,
+                                                          aPlanes[aChosen],
+                                                          theEFMap,
+                                                          aDContact,
+                                                          true,
+                                                          aParTolBp,
+                                                          aBandTolBp,
+                                                          theTol3d,
+                                                          true);
+      const ChFi3d_EndBoundaryChain aClip2 =
+        clipEndChainToDist(aRaw2, aDContact, 0.0, true, aSpanTol);
+      if (aClip2.IsValid && aClip2.ReachesContact)
+      {
+        thePlan.EndChainFirst = aClip2;
+      }
+    }
+    if (aAtLastBp && thePlan.EndChainLast.IsValid && !thePlan.EndChainLast.ReachesContact
+        && (thePlan.EndChainLast.IsSlanted || thePlan.EndChainLast.Segments.Length() >= 2))
+    {
+      const ChFi3d_EndBoundaryChain aRaw2 = traceEndChain(aOWChosen,
+                                                          aFaces[aChosen],
+                                                          aSpineEdgeBp,
+                                                          aVLastBp,
+                                                          aVFirstBp,
+                                                          aPv,
+                                                          aAxis,
+                                                          aTrans[aChosen],
+                                                          aNsolidChosen,
+                                                          aPlanes[aChosen],
+                                                          theEFMap,
+                                                          aDContact,
+                                                          false,
+                                                          aParTolBp,
+                                                          aBandTolBp,
+                                                          theTol3d,
+                                                          true);
+      const ChFi3d_EndBoundaryChain aClip2 =
+        clipEndChainToDist(aRaw2, aDContact, aSpineLen, false, aSpanTol);
+      if (aClip2.IsValid && aClip2.ReachesContact)
+      {
+        thePlan.EndChainLast = aClip2;
+      }
+    }
+  }
+
   thePlan.EndChainFirst.OppUAtEnd = thePlan.OppUFirst;
   thePlan.EndChainLast.OppUAtEnd  = thePlan.OppULast;
+
+  // Record all horizontal step edges absorbed by EndChainFirst / EndChainLast so Guardrail 4
+  // and aRawSpans do not double-process or misclassify them as interior notches/overhangs.
+  NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aAbsorbedStepEdges;
+  auto collectAbsorbedSteps = [&](const ChFi3d_EndBoundaryChain& theCh) {
+    if (!theCh.IsValid)
+    {
+      return;
+    }
+    for (int k = 1; k <= theCh.Segments.Length(); ++k)
+    {
+      if (theCh.Segments.Value(k).IsHorizontalStep)
+      {
+        aAbsorbedStepEdges.Add(theCh.Segments.Value(k).Edge);
+      }
+    }
+  };
+  collectAbsorbedSteps(thePlan.EndChainFirst);
+  collectAbsorbedSteps(thePlan.EndChainLast);
 
   thePlan.CliffUFirst =
     thePlan.EndChainFirst.IsValid ? thePlan.EndChainFirst.UAtContact : 0.0;
@@ -1482,6 +1604,10 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   {
     const ChFi3d_CliffCandidate& aC = thePlan.Candidates.Value(i);
     if (aC.SupportSide != thePlan.CliffSide || aC.Kind != ChFi3d_EdgeNotch)
+    {
+      continue;
+    }
+    if (aAbsorbedStepEdges.Contains(aC.Edge))
     {
       continue;
     }
@@ -1526,15 +1652,80 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     }
     for (int k = 1; k <= theCh.Segments.Length(); ++k)
     {
-      const ChFi3d_EndBoundarySeg& aS = theCh.Segments.Value(k);
+      ChFi3d_EndBoundarySeg& aS = theCh.Segments.ChangeValue(k);
       if (!aS.IsLine || !aS.IsPlanarAdj)
       {
         return false; // v1 gate: curved edge or non-planar end wall (V2-5)
       }
       const gp_Pln aPlS = BRepAdaptor_Surface(aS.AdjFace, false).Plane();
-      if (std::abs(aPlS.Axis().Direction().Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
+      const gp_Dir aNS  = aPlS.Axis().Direction();
+      if (aS.IsHorizontalStep)
       {
-        return false; // Constraint 3: reject grazing end-wall planes nearly parallel to spine axis
+        // V2-3: Horizontal step wall must be spine-parallel & intersect cylinder strictly in (0, aCylAng).
+        if (!aS.IsConvex || std::abs(aNS.Dot(aAxis)) > 1.e-4)
+        {
+          return false;
+        }
+        const double aA    = theRadius * aNS.Dot(aCylX);
+        const double aB    = theRadius * aNS.Dot(aCylY);
+        const double aCval = gp_Vec(aCenter, aPlS.Location()).Dot(gp_Vec(aNS));
+        const double aM    = std::hypot(aA, aB);
+        if (aM <= Precision::Confusion() || std::abs(aCval) > aM + aSpanTol)
+        {
+          return false;
+        }
+        const double aRatio    = std::max(-1.0, std::min(1.0, aCval / aM));
+        const double aPhi      = std::atan2(aB, aA);
+        const double aDelta    = std::acos(aRatio);
+        const double aRoots[2] = {aPhi + aDelta, aPhi - aDelta};
+        bool         aFoundU   = false;
+        double       aBestU    = 0.0;
+        double       aBestDist = RealLast();
+        for (double aR : aRoots)
+        {
+          while (aR < 0.0)
+          {
+            aR += 2.0 * M_PI;
+          }
+          while (aR >= 2.0 * M_PI)
+          {
+            aR -= 2.0 * M_PI;
+          }
+          if (aR <= Precision::Angular() || aR >= aCylAng - Precision::Angular())
+          {
+            continue;
+          }
+          const gp_Pnt aPt = aCenter.Translated(theRadius * std::cos(aR) * gp_Vec(aCylX)
+                                                + theRadius * std::sin(aR) * gp_Vec(aCylY));
+          double       aUs = 0.0, aVs = 0.0;
+          ElSLib::PlaneParameters(aPlSup.Position(), aPt, aUs, aVs);
+          const gp_Pnt aPtOnSup = ElSLib::PlaneValue(aUs, aVs, aPlSup.Position());
+          const double aHeight  = gp_Vec(aPtOnSup, aPt).Dot(gp_Vec(aDSup));
+          if (aHeight <= aSpanTol)
+          {
+            continue;
+          }
+          const double aDistU = std::abs(aR - aUCliffBase);
+          if (aDistU < aBestDist)
+          {
+            aFoundU   = true;
+            aBestDist = aDistU;
+            aBestU    = aR;
+          }
+        }
+        if (!aFoundU)
+        {
+          return false;
+        }
+        aS.UWallStep = aBestU;
+      }
+      else
+      {
+        // Constraint 3: reject grazing end-wall planes nearly parallel to spine axis
+        if (std::abs(aNS.Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
+        {
+          return false;
+        }
       }
     }
     return true;
@@ -1727,9 +1918,18 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     }
 
     // Strict u_cyl monotonicity across all joints P[0..N] (prevents bow-tie self-intersection).
+    // V2-3 horizontal step segments lie on a constant-u generator (u[k+1] == u[k] == UWallStep).
     for (int k = 0; k < aN; ++k)
     {
-      if (aSignCyl * (theUJoints[k + 1] - theUJoints[k]) <= 1.e-3)
+      const ChFi3d_EndBoundarySeg& aSegK = theCh.Segments.Value(k + 1);
+      if (aSegK.IsHorizontalStep)
+      {
+        if (std::abs(theUJoints[k + 1] - theUJoints[k]) > 1.e-3)
+        {
+          return false;
+        }
+      }
+      else if (aSignCyl * (theUJoints[k + 1] - theUJoints[k]) <= 1.e-3)
       {
         return false;
       }
@@ -1771,7 +1971,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
         if (theD >= aS.D0 - aSpanTol && theD <= aS.D1 + aSpanTol)
         {
           double aUVal = aS.U1;
-          if (std::abs(aS.D1 - aS.D0) <= aSpanTol)
+          if (aS.IsHorizontalStep || std::abs(aS.D1 - aS.D0) <= aSpanTol)
           {
             aUVal = theIsFirst ? std::max(aS.U0, aS.U1) : std::min(aS.U0, aS.U1);
           }
@@ -1867,6 +2067,10 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       {
         for (int k = 1; k <= theCh.Segments.Length(); ++k)
         {
+          if (theCh.Segments.Value(k).IsHorizontalStep)
+          {
+            continue; // Skip constant-u horizontal step (aAxis . aNk == 0)
+          }
           const double aU0 = std::min(theJoints[k - 1], theJoints[k]);
           const double aU1 = std::max(theJoints[k - 1], theJoints[k]);
           if (theUCyl >= aU0 - 1.e-6 && theUCyl <= aU1 + 1.e-6)
@@ -1897,6 +2101,10 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
         for (int k = 1; k <= theCh.Segments.Length(); ++k)
         {
           const ChFi3d_EndBoundarySeg& aS = theCh.Segments.Value(k);
+          if (aS.IsHorizontalStep)
+          {
+            continue;
+          }
           if (aDSupPt >= aS.D0 - aSpanTol && aDSupPt <= aS.D1 + aSpanTol)
           {
             aUseIdx = k;
@@ -2299,6 +2507,10 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   {
     const ChFi3d_CliffCandidate& aC = thePlan.Candidates.Value(i);
     if (aC.SupportSide != thePlan.CliffSide || aC.Kind != ChFi3d_EdgeCliff)
+    {
+      continue;
+    }
+    if (aAbsorbedStepEdges.Contains(aC.Edge))
     {
       continue;
     }

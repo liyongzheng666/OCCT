@@ -102,6 +102,8 @@ struct ChFi3d_EndBoundarySeg
   bool          IsPerpToSupport    = true;  //!< |N_adj . N_sup| <= 1e-4 (no Y-draft skew).
   bool          IsCoplanarWithPrev = false;
   bool          SameFaceWithPrev   = false;
+  bool          IsHorizontalStep   = false; //!< V2-3: spine-parallel ledge/shoulder segment (d = const, u = UWallStep).
+  double        UWallStep          = 0.0;   //!< V2-3: constant cylinder angle u for IsHorizontalStep segment.
 };
 
 //! Ordered outer-wire end-boundary chain on CliffSide leaving VFirst (isFirst=true) or VLast (isFirst=false).
