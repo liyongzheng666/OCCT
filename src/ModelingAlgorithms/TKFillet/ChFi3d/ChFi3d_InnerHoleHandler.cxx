@@ -3716,8 +3716,19 @@ bool ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(ChFi3d_Builder& theB
         return failCleanly();
       }
 
-      // Constraint 11: Clip W_fillet by any opposite-end CONVEX slanted/multi-face chain.
-      auto clipByConvexChain = [&](const ChFi3d_EndBoundaryChain& theCh) -> bool {
+      // Constraint 11 + V2-2: Exact clipping of W_fillet by any opposite-end CONVEX slanted/multi-face chain.
+      const gp_Pln aPlSupF  = BRepAdaptor_Surface(aP.SupportFace, false).Plane();
+      const gp_Dir aNFrontF = computePlanarSolidNormal(aPlSupF, aP.SupportFace);
+      const gp_Pnt aCliffPt = (aP.CliffSide == 1) ? aP.CylP1 : aP.CylP2;
+      const gp_Vec aVToClf(aP.SpinePStart, aCliffPt);
+      if (aVToClf.SquareMagnitude() <= Precision::SquareConfusion())
+      {
+        return failCleanly();
+      }
+      const gp_Dir aVtSupF(aVToClf);
+
+      auto clipByConvexChain = [&](const ChFi3d_EndBoundaryChain& theCh,
+                                   const bool                     theIsFirst) -> bool {
         if (!theCh.IsValid || theCh.HasConcaveSeg
             || (!theCh.IsSlanted && theCh.Segments.Length() < 2))
         {
@@ -3731,6 +3742,97 @@ bool ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(ChFi3d_Builder& theB
           4.0 * std::max({aX2 - aX1, aY2 - aY1, aZ2 - aZ1, aR, aSpanLen, 10.0});
 
         const int aNSeg = theCh.Segments.Length();
+        if (aNSeg >= 2)
+        {
+          bool aAllExtruded = true;
+          for (int k = 1; k <= aNSeg; ++k)
+          {
+            const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
+            if (!aSeg.IsPlanarAdj || aSeg.AdjFace.IsNull())
+            {
+              return false;
+            }
+            const gp_Pln aPlW = BRepAdaptor_Surface(aSeg.AdjFace, false).Plane();
+            if (std::abs(aPlW.Axis().Direction().Dot(aNFrontF)) >= 1.e-4)
+            {
+              aAllExtruded = false;
+            }
+          }
+
+          if (aAllExtruded)
+          {
+            // Exact single-solid 2D exterior polygon prism extruded along aNFrontF.
+            // Handles arbitrary concave kinks (e.g. N1) and non-monotone zigzags/hourglasses/barrels!
+            const double aUOut = theIsFirst ? (std::min(theCh.UMin, aUStart) - aBig)
+                                            : (std::max(theCh.UMax, aUEnd) + aBig);
+            auto ptFront = [&](const double theU, const double theD) -> gp_Pnt {
+              return aP.SpinePStart.Translated(theU * gp_Vec(aP.CylAxis) + theD * gp_Vec(aVtSupF)
+                                               - 0.25 * aBig * gp_Vec(aNFrontF));
+            };
+            const ChFi3d_EndBoundarySeg& aFirstSeg = theCh.Segments.Value(1);
+            const ChFi3d_EndBoundarySeg& aLastSeg  = theCh.Segments.Value(aNSeg);
+            BRepBuilderAPI_MakePolygon   aExclPoly;
+            aExclPoly.Add(ptFront(aUOut, -0.25 * aBig));
+            aExclPoly.Add(ptFront(aFirstSeg.U0, -0.25 * aBig));
+            aExclPoly.Add(ptFront(aFirstSeg.U0, aFirstSeg.D0));
+            for (int k = 1; k <= aNSeg; ++k)
+            {
+              const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
+              aExclPoly.Add(ptFront(aSeg.U1, aSeg.D1));
+            }
+            aExclPoly.Add(ptFront(aLastSeg.U1, aLastSeg.D1 + 0.25 * aBig));
+            aExclPoly.Add(ptFront(aUOut, aLastSeg.D1 + 0.25 * aBig));
+            aExclPoly.Close();
+            if (!aExclPoly.IsDone())
+            {
+              return false;
+            }
+            BRepBuilderAPI_MakeFace aFExcl(aExclPoly.Wire(), true);
+            if (!aFExcl.IsDone())
+            {
+              return false;
+            }
+            TopoDS_Shape aExclPrism =
+              BRepPrimAPI_MakePrism(aFExcl.Face(), 1.5 * aBig * gp_Vec(aNFrontF), true).Shape();
+            BOPAlgo_BOP aCutW;
+            aCutW.SetOperation(BOPAlgo_CUT);
+            aCutW.AddArgument(aWedge);
+            aCutW.AddTool(aExclPrism);
+            aCutW.SetRunParallel(false);
+            aCutW.Perform();
+            if (aCutW.HasErrors() || aCutW.Shape().IsNull())
+            {
+              return false;
+            }
+            aWedge = aCutW.Shape();
+            return true;
+          }
+
+          // 3D Y-skewed multi-face opposite chain: allow half-space intersection ONLY if strictly convex.
+          std::vector<gp_Pnt> aChainPts;
+          aChainPts.push_back(aP.SpinePStart.Translated(theCh.Segments.Value(1).U0 * gp_Vec(aP.CylAxis)
+                                                        + theCh.Segments.Value(1).D0 * gp_Vec(aVtSupF)));
+          for (int k = 1; k <= aNSeg; ++k)
+          {
+            const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
+            aChainPts.push_back(
+              aP.SpinePStart.Translated(aSeg.U1 * gp_Vec(aP.CylAxis) + aSeg.D1 * gp_Vec(aVtSupF)));
+          }
+          for (int k = 1; k <= aNSeg; ++k)
+          {
+            const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
+            const gp_Pln                 aPlW = BRepAdaptor_Surface(aSeg.AdjFace, false).Plane();
+            const gp_Dir                 aNO  = computePlanarSolidNormal(aPlW, aSeg.AdjFace);
+            for (const gp_Pnt& aPt : aChainPts)
+            {
+              if (gp_Vec(aPlW.Location(), aPt).Dot(gp_Vec(aNO)) > 1.e-3)
+              {
+                return false; // Non-convex 3D Y-skewed multi-face opposite wall: cleanly refuse
+              }
+            }
+          }
+        }
+
         for (int k = 1; k <= aNSeg; ++k)
         {
           const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
@@ -3775,7 +3877,7 @@ bool ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(ChFi3d_Builder& theB
         return true;
       };
 
-      if (!clipByConvexChain(aP.EndChainFirst) || !clipByConvexChain(aP.EndChainLast))
+      if (!clipByConvexChain(aP.EndChainFirst, true) || !clipByConvexChain(aP.EndChainLast, false))
       {
         return failCleanly();
       }

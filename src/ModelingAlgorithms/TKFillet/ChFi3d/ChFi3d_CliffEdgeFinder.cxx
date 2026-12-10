@@ -1511,22 +1511,18 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   const gp_Cylinder aFilCyl(aCylAx3, theRadius);
   const double      aSignCyl    = (thePlan.CliffSide == 2) ? 1.0 : -1.0;
 
-  auto checkEndChainV1 = [&](const ChFi3d_EndBoundaryChain& theCh, const bool theActive) -> bool {
+  auto checkEndChainV1 = [&](ChFi3d_EndBoundaryChain& theCh, const bool theActive) -> bool {
     if (!theActive)
     {
       return true;
     }
     if (theCh.HasMixedConvexity)
     {
-      return false; // V2-1 guardrail: forbid mixed convex/concave segments on same end chain
-    }
-    if (!theCh.IsMonotoneU)
-    {
-      return false; // V1/V2-1 gate: non-monotone zigzag/hourglass end chain (V2-2)
+      return false; // V2-1/V2-2 guardrail: forbid mixed convex/concave segments on same end chain
     }
     if (theCh.IsSlanted && !theCh.ReachesContact)
     {
-      return false; // V1/V2-1 gate: slanted end + low shoulder/overhang (V2-3)
+      return false; // V2-3 guardrail: unabsorbable overhang/ledge (concave, oblique, curved, or dead-end)
     }
     for (int k = 1; k <= theCh.Segments.Length(); ++k)
     {
@@ -1548,6 +1544,423 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   {
     thePlan.IsRadiusTooLarge = true;
     return true;
+  }
+
+  // V2-2: Unified crease-cylinder joint evaluator & strict u_cyl monotonicity guard
+  // (catches 3D Y-skewed crease crossings / bow-tie wires on both convex and concave multi-face chains).
+  auto computeEndChainJoints = [&](const ChFi3d_EndBoundaryChain& theCh,
+                                   const bool                     theActive,
+                                   std::vector<double>&           theUJoints,
+                                   bool&                          theShallowBreakout) -> bool {
+    theUJoints.clear();
+    theShallowBreakout = false;
+    if (!theActive || !theCh.IsValid || theCh.Segments.IsEmpty())
+    {
+      return true;
+    }
+    const int aN = theCh.Segments.Length();
+    theUJoints.assign(aN + 1, 0.0);
+    theUJoints[0]  = aUOppBase;
+    theUJoints[aN] = aUCliffBase;
+    if (aN < 2)
+    {
+      return true;
+    }
+
+    for (int k = 1; k < aN; ++k)
+    {
+      const ChFi3d_EndBoundarySeg& aSegLow  = theCh.Segments.Value(k);
+      const ChFi3d_EndBoundarySeg& aSegHigh = theCh.Segments.Value(k + 1);
+      if (aSegHigh.SameFaceWithPrev)
+      {
+        // Coplanar split: find cylinder angle u whose d_sup matches aSegLow.D1
+        double aBestU = 0.5 * (theUJoints[k - 1] + aUCliffBase);
+        double aLo    = std::min(aUOppBase, aUCliffBase);
+        double aHi    = std::max(aUOppBase, aUCliffBase);
+        for (int it = 0; it < 32; ++it)
+        {
+          const double aMid = 0.5 * (aLo + aHi);
+          const gp_Pnt aPm  = aCenter.Translated(theRadius * std::cos(aMid) * gp_Vec(aCylX)
+                                                 + theRadius * std::sin(aMid) * gp_Vec(aCylY));
+          const double aDm  = gp_Vec(aPv, aPm).Dot(gp_Vec(aVtSupDir));
+          const bool   aInc = (thePlan.CliffSide == 2);
+          if ((aInc && aDm < aSegLow.D1) || (!aInc && aDm > aSegLow.D1))
+          {
+            aLo = aMid;
+          }
+          else
+          {
+            aHi = aMid;
+          }
+          aBestU = aMid;
+        }
+        theUJoints[k] = aBestU;
+        continue;
+      }
+
+      const TopoDS_Vertex& aVk  = aSegLow.EndVtx;
+      const gp_Pnt         aPVk = BRep_Tool::Pnt(aVk);
+      const bool           aExpForward = !aSegLow.IsConvex;
+      TopoDS_Edge          aESplit;
+      TopoDS_Edge          aESplitFallback;
+      for (TopExp_Explorer aExE(aSegLow.AdjFace, TopAbs_EDGE); aExE.More(); aExE.Next())
+      {
+        const TopoDS_Edge& aEc = TopoDS::Edge(aExE.Current());
+        if (BRep_Tool::Degenerated(aEc) || aEc.IsSame(aSegLow.Edge) || aEc.IsSame(aSegHigh.Edge)
+            || !theEFMap.Contains(aEc))
+        {
+          continue;
+        }
+        TopoDS_Vertex aVa, aVb;
+        TopExp::Vertices(aEc, aVa, aVb);
+        if (!aVk.IsSame(aVa) && !aVk.IsSame(aVb))
+        {
+          continue;
+        }
+        bool aSharesHigh = false;
+        for (NCollection_List<TopoDS_Shape>::Iterator aItF(theEFMap(aEc)); aItF.More(); aItF.Next())
+        {
+          if (aItF.Value().IsSame(aSegHigh.AdjFace))
+          {
+            aSharesHigh = true;
+            break;
+          }
+        }
+        if (!aSharesHigh)
+        {
+          continue;
+        }
+        if (aESplitFallback.IsNull())
+        {
+          aESplitFallback = aEc;
+        }
+        const TopoDS_Vertex aVOther = aVk.IsSame(aVa) ? aVb : aVa;
+        const double        aDotFwd = gp_Vec(aPVk, BRep_Tool::Pnt(aVOther)).Dot(gp_Vec(aNFrontOut));
+        if ((aExpForward && aDotFwd > 1.e-3) || (!aExpForward && aDotFwd < -1.e-3))
+        {
+          aESplit = aEc;
+          break;
+        }
+      }
+      if (aESplit.IsNull())
+      {
+        aESplit = aESplitFallback;
+      }
+      if (aESplit.IsNull())
+      {
+        return false;
+      }
+      BRepAdaptor_Curve aBcSp(aESplit);
+      if (aBcSp.GetType() != GeomAbs_Line)
+      {
+        return false;
+      }
+      TopoDS_Vertex aVa, aVb;
+      TopExp::Vertices(aESplit, aVa, aVb);
+      const TopoDS_Vertex aVOther  = aVk.IsSame(aVa) ? aVb : aVa;
+      const gp_Pnt        aPOther  = BRep_Tool::Pnt(aVOther);
+      const gp_Vec        aVEdge(aPVk, aPOther);
+      const double        aEdgeLen = aVEdge.Magnitude();
+      if (aEdgeLen <= aSpanTol)
+      {
+        return false;
+      }
+      const double aDotFwd = aVEdge.Dot(gp_Vec(aNFrontOut));
+      if (aExpForward && aDotFwd <= 1.e-3)
+      {
+        return false;
+      }
+      if (!aExpForward && aDotFwd >= -1.e-3)
+      {
+        return false;
+      }
+      const gp_Dir        aDirRay = aExpForward ? gp_Dir(aVEdge) : gp_Dir(-aVEdge);
+      IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirRay), IntAna_Quadric(aFilCyl));
+      if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
+      {
+        return false;
+      }
+      bool   aFound         = false;
+      bool   aFoundPastEdge = false;
+      double aBestT         = RealLast();
+      double aBestU         = 0.0;
+      for (int r = 1; r <= aIntSp.NbPoints(); ++r)
+      {
+        const double aT = aIntSp.ParamOnConic(r);
+        if (aT <= aSpanTol)
+        {
+          continue;
+        }
+        double aUc = 0.0, aVc = 0.0;
+        ElSLib::CylinderParameters(aCylAx3, theRadius, aIntSp.Point(r), aUc, aVc);
+        while (aUc < -M_PI)
+          aUc += 2.0 * M_PI;
+        while (aUc >= M_PI)
+          aUc -= 2.0 * M_PI;
+        if (aUc <= Precision::Angular() || aUc >= aCylAng - Precision::Angular())
+        {
+          continue;
+        }
+        if (aExpForward && aT >= aEdgeLen - aSpanTol)
+        {
+          aFoundPastEdge = true;
+          continue;
+        }
+        if (aT < aBestT)
+        {
+          aFound = true;
+          aBestT = aT;
+          aBestU = aUc;
+        }
+      }
+      if (!aFound)
+      {
+        if (aExpForward && aFoundPastEdge)
+        {
+          theShallowBreakout = true;
+          theUJoints.clear();
+          return true;
+        }
+        return false;
+      }
+      theUJoints[k] = aBestU;
+    }
+
+    // Strict u_cyl monotonicity across all joints P[0..N] (prevents bow-tie self-intersection).
+    for (int k = 0; k < aN; ++k)
+    {
+      if (aSignCyl * (theUJoints[k + 1] - theUJoints[k]) <= 1.e-3)
+      {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  std::vector<double> aUJointsFirst, aUJointsLast;
+  bool                aShallowBreakFirst = false, aShallowBreakLast = false;
+  if (!computeEndChainJoints(thePlan.EndChainFirst,
+                             aFirstNeedsCustom,
+                             aUJointsFirst,
+                             aShallowBreakFirst)
+      || !computeEndChainJoints(thePlan.EndChainLast,
+                                aLastNeedsCustom,
+                                aUJointsLast,
+                                aShallowBreakLast))
+  {
+    thePlan.IsRadiusTooLarge = true;
+    return true;
+  }
+
+  // Constraint 4 (V2-2/V2-3 upgraded: exact per-kink F_front & per-joint + 17-sample cylinder non-collision)
+  {
+    auto evalChainUAtD = [&](const ChFi3d_EndBoundaryChain& theCh,
+                             const bool                     theActive,
+                             const bool                     theIsFirst,
+                             const double                   theFallbackU,
+                             const double                   theD) -> double {
+      if (!theActive || !theCh.IsValid || theCh.Segments.IsEmpty())
+      {
+        return theFallbackU;
+      }
+      bool   aMatched = false;
+      double aBestU   = theFallbackU;
+      for (int k = 1; k <= theCh.Segments.Length(); ++k)
+      {
+        const ChFi3d_EndBoundarySeg& aS = theCh.Segments.Value(k);
+        if (theD >= aS.D0 - aSpanTol && theD <= aS.D1 + aSpanTol)
+        {
+          double aUVal = aS.U1;
+          if (std::abs(aS.D1 - aS.D0) <= aSpanTol)
+          {
+            aUVal = theIsFirst ? std::max(aS.U0, aS.U1) : std::min(aS.U0, aS.U1);
+          }
+          else
+          {
+            const double aFrac = std::max(0.0, std::min(1.0, (theD - aS.D0) / (aS.D1 - aS.D0)));
+            aUVal              = aS.U0 + aFrac * (aS.U1 - aS.U0);
+          }
+          if (!aMatched)
+          {
+            aBestU   = aUVal;
+            aMatched = true;
+          }
+          else
+          {
+            aBestU = theIsFirst ? std::max(aBestU, aUVal) : std::min(aBestU, aUVal);
+          }
+        }
+      }
+      if (aMatched)
+      {
+        return aBestU;
+      }
+      return (theD <= theCh.Segments.First().D0) ? theCh.Segments.First().U0
+                                                 : theCh.Segments.Last().U1;
+    };
+
+    if (aFirstNeedsCustom || aLastNeedsCustom)
+    {
+      std::vector<double> aCheckDs = {0.0, aDContact};
+      if (aFirstNeedsCustom && thePlan.EndChainFirst.IsValid)
+      {
+        for (int k = 1; k <= thePlan.EndChainFirst.Segments.Length(); ++k)
+        {
+          aCheckDs.push_back(thePlan.EndChainFirst.Segments.Value(k).D0);
+          aCheckDs.push_back(thePlan.EndChainFirst.Segments.Value(k).D1);
+        }
+      }
+      if (aLastNeedsCustom && thePlan.EndChainLast.IsValid)
+      {
+        for (int k = 1; k <= thePlan.EndChainLast.Segments.Length(); ++k)
+        {
+          aCheckDs.push_back(thePlan.EndChainLast.Segments.Value(k).D0);
+          aCheckDs.push_back(thePlan.EndChainLast.Segments.Value(k).D1);
+        }
+      }
+      for (const double aDVal : aCheckDs)
+      {
+        const double aUL = evalChainUAtD(thePlan.EndChainFirst, aFirstNeedsCustom, true, 0.0, aDVal);
+        const double aUR =
+          evalChainUAtD(thePlan.EndChainLast, aLastNeedsCustom, false, aSpineLen, aDVal);
+        if (aUL >= aUR - aSpanTol)
+        {
+          thePlan.IsRadiusTooLarge = true;
+          return true;
+        }
+      }
+    }
+
+    auto evalChainVAtU = [&](const ChFi3d_EndBoundaryChain& theCh,
+                             const std::vector<double>&     theJoints,
+                             const bool                     theActive,
+                             const bool                     theIsFirst,
+                             const double                   theFallbackV,
+                             const double                   theUCyl,
+                             double&                        theOutV) -> bool {
+      if (!theActive || !theCh.IsValid || theCh.Segments.IsEmpty())
+      {
+        theOutV = theFallbackV;
+        return true;
+      }
+      auto evalSegV = [&](const int theIdx, double& theV) -> bool {
+        const gp_Pln aPlk   = BRepAdaptor_Surface(theCh.Segments.Value(theIdx).AdjFace, false).Plane();
+        const gp_Dir aNk    = aPlk.Axis().Direction();
+        const double aDenom = gp_Vec(aAxis).Dot(gp_Vec(aNk));
+        if (std::abs(aDenom) <= THE_GRAZING_SIN_THRESHOLD)
+        {
+          return false;
+        }
+        const double aCk = gp_Vec(aCenter, aPlk.Location()).Dot(gp_Vec(aNk));
+        const double aNum =
+          aCk
+          - theRadius
+              * (std::cos(theUCyl) * gp_Vec(aCylX).Dot(gp_Vec(aNk))
+                 + std::sin(theUCyl) * gp_Vec(aCylY).Dot(gp_Vec(aNk)));
+        theV = aNum / aDenom;
+        return true;
+      };
+
+      bool   aMatched = false;
+      double aBestV   = theFallbackV;
+      if (static_cast<int>(theJoints.size()) == theCh.Segments.Length() + 1)
+      {
+        for (int k = 1; k <= theCh.Segments.Length(); ++k)
+        {
+          const double aU0 = std::min(theJoints[k - 1], theJoints[k]);
+          const double aU1 = std::max(theJoints[k - 1], theJoints[k]);
+          if (theUCyl >= aU0 - 1.e-6 && theUCyl <= aU1 + 1.e-6)
+          {
+            double aVk = 0.0;
+            if (!evalSegV(k, aVk))
+            {
+              return false;
+            }
+            if (!aMatched)
+            {
+              aBestV   = aVk;
+              aMatched = true;
+            }
+            else
+            {
+              aBestV = theIsFirst ? std::max(aBestV, aVk) : std::min(aBestV, aVk);
+            }
+          }
+        }
+      }
+      else
+      {
+        const gp_Pnt aPt0    = aCenter.Translated(theRadius * std::cos(theUCyl) * gp_Vec(aCylX)
+                                                  + theRadius * std::sin(theUCyl) * gp_Vec(aCylY));
+        const double aDSupPt = gp_Vec(aPv, aPt0).Dot(gp_Vec(aVtSupDir));
+        int          aUseIdx = 1;
+        for (int k = 1; k <= theCh.Segments.Length(); ++k)
+        {
+          const ChFi3d_EndBoundarySeg& aS = theCh.Segments.Value(k);
+          if (aDSupPt >= aS.D0 - aSpanTol && aDSupPt <= aS.D1 + aSpanTol)
+          {
+            aUseIdx = k;
+            break;
+          }
+          if (aDSupPt > aS.D1)
+          {
+            aUseIdx = k;
+          }
+        }
+        if (!evalSegV(aUseIdx, aBestV))
+        {
+          return false;
+        }
+        aMatched = true;
+      }
+      if (!aMatched)
+      {
+        return false;
+      }
+      theOutV = aBestV;
+      return true;
+    };
+
+    if (aFirstNeedsCustom || aLastNeedsCustom)
+    {
+      std::vector<double> aCheckUs;
+      constexpr int       aNbMidCheck = 17;
+      for (int m = 0; m < aNbMidCheck; ++m)
+      {
+        aCheckUs.push_back(aCylAng * (static_cast<double>(m) / (aNbMidCheck - 1)));
+      }
+      for (const double aUj : aUJointsFirst)
+      {
+        aCheckUs.push_back(aUj);
+      }
+      for (const double aUj : aUJointsLast)
+      {
+        aCheckUs.push_back(aUj);
+      }
+      for (const double aUm : aCheckUs)
+      {
+        double aVL = 0.0, aVR = aSpineLen;
+        if (!evalChainVAtU(thePlan.EndChainFirst,
+                           aUJointsFirst,
+                           aFirstNeedsCustom,
+                           true,
+                           0.0,
+                           aUm,
+                           aVL)
+            || !evalChainVAtU(thePlan.EndChainLast,
+                              aUJointsLast,
+                              aLastNeedsCustom,
+                              false,
+                              aSpineLen,
+                              aUm,
+                              aVR)
+            || aVL >= aVR - aSpanTol)
+        {
+          thePlan.IsRadiusTooLarge = true;
+          return true;
+        }
+      }
+    }
   }
 
   // Stage 2 (Constraints 6-9): Evaluate finite-domain boundedness & side-wall hole safety

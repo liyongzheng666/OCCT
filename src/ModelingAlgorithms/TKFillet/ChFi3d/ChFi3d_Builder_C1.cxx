@@ -1724,6 +1724,16 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
   }
   theStripe->SetIndexPoint(aIPs[aN], theIsFirst, aCliffSide);
 
+  // Verify strict u_cyl monotonicity across P[0..N] to prevent bow-tie / self-intersecting wires.
+  const double aSignCyl = (aCliffSide == 2) ? 1.0 : -1.0;
+  for (int k = 0; k < aN; ++k)
+  {
+    if (aSignCyl * (aUVCyl[k + 1].X() - aUVCyl[k].X()) <= 1.e-4)
+    {
+      throw Standard_Failure("PerformCliffMultiFaceEndCorner : non-monotone u_cyl crease order");
+    }
+  }
+
   // 2. Build bounded cylinder adaptor covering all end-cap points (supports outward flare & drafted ends).
   double aVMinAll = std::min(aFi1.FirstParameter(), aFi2.FirstParameter());
   double aVMaxAll = std::max(aFi1.LastParameter(), aFi2.LastParameter());
