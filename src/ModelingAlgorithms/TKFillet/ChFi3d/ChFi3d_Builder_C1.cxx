@@ -19,6 +19,7 @@
 
 #include <Adaptor2d_Curve2d.hxx>
 #include <Blend_FuncInv.hxx>
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgo_NormalProjection.hxx>
 #include <BRepBlend_Line.hxx>
 #include <BRepExtrema_ExtCC.hxx>
@@ -211,6 +212,7 @@ static bool Update(const occ::handle<Adaptor3d_Surface>& fb,
     int    nbp = Intersection.NbPoints(), i, isol = 0, isolbis = 0;
     double dist    = Precision::Infinite();
     double distbis = Precision::Infinite();
+    const double aWTol = Precision::PConfusion();
     for (i = 1; i <= nbp; i++)
     {
       w = Intersection.Point(i).W();
@@ -218,7 +220,7 @@ static bool Update(const occ::handle<Adaptor3d_Surface>& fb,
       {
         w = recadre(w, wop, isfirst, uf, ul);
       }
-      if (uf <= w && ul >= w && std::abs(w - wop) < dist)
+      if (uf - aWTol <= w && ul + aWTol >= w && std::abs(w - wop) < dist)
       {
         isol = i;
         dist = std::abs(w - wop);
@@ -269,6 +271,10 @@ static bool Update(const occ::handle<Adaptor3d_Surface>& fb,
         w = ElCLib::InPeriod(w, uf, ul);
       }
     }
+    if (!isperiodic)
+    {
+      w = std::max(uf, std::min(ul, w));
+    }
     fi.SetParameter(w, isfirst);
     cp.Reset();
     cp.SetPoint(ct->Value(w));
@@ -315,7 +321,10 @@ static bool IntersUpdateOnSame(occ::handle<GeomAdaptor_Surface>& HGs,
   }
   else
   {
-    Hc3df = new GeomAdaptor_Curve(c3dFI, uf, ul);
+    const double aMargin = std::max(Tol, Precision::PConfusion());
+    const double aUfExt  = std::max(c3dFI->FirstParameter(), uf - aMargin);
+    const double aUlExt  = std::min(c3dFI->LastParameter(), ul + aMargin);
+    Hc3df                = new GeomAdaptor_Curve(c3dFI, aUfExt, aUlExt);
   }
 
   if (Update(HBs, Hc3df, FIop, CPop, FprolUV, isFirst, c3dU))
@@ -902,6 +911,66 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
       saveCPopArc.SetPoint(CPopArc.Point());
       CPopArc = saveCPopArc;
       return;
+    }
+
+    if (inters && saveCPopArc.IsOnArc() && !saveCPopArc.Arc().IsSame(Arcprol))
+    {
+      const TopoDS_Edge& aSavedArc = saveCPopArc.Arc();
+      TopoDS_Vertex      aVa, aVb;
+      TopExp::Vertices(aSavedArc, aVa, aVb);
+      if (!aVa.IsSame(Vtx) && !aVb.IsSame(Vtx))
+      {
+        const double aMatchTol = std::max(10.0 * tolapp3d, saveCPopArc.Tolerance());
+        if (saveCPopArc.IsVertex())
+        {
+          const TopoDS_Vertex& aSavedVtx = saveCPopArc.Vertex();
+          if (CPopArc.Point().Distance(BRep_Tool::Pnt(aSavedVtx))
+              <= std::max(aMatchTol, BRep_Tool::Tolerance(aSavedVtx)))
+          {
+            CPopArc.SetVertex(aSavedVtx);
+            CPopArc.SetPoint(BRep_Tool::Pnt(aSavedVtx));
+          }
+        }
+        else if (CPopArc.Point().Distance(saveCPopArc.Point()) <= aMatchTol)
+        {
+          CPopArc.SetArc(saveCPopArc.Tolerance(),
+                         aSavedArc,
+                         saveCPopArc.ParameterOnArc(),
+                         saveCPopArc.TransitionOnArc());
+        }
+        else
+        {
+          BRepAdaptor_Curve aSavedCurve(aSavedArc);
+          Extrema_ExtPC     aExtPC(CPopArc.Point(), aSavedCurve);
+          if (aExtPC.IsDone() && aExtPC.NbExt() > 0)
+          {
+            int    aBestIdx  = 0;
+            double aBestSqD  = RealLast();
+            for (int aEi = 1; aEi <= aExtPC.NbExt(); ++aEi)
+            {
+              if (aExtPC.SquareDistance(aEi) < aBestSqD)
+              {
+                aBestSqD = aExtPC.SquareDistance(aEi);
+                aBestIdx = aEi;
+              }
+            }
+            if (aBestIdx > 0 && aBestSqD <= aMatchTol * aMatchTol)
+            {
+              const double aUArc  = aExtPC.Point(aBestIdx).Parameter();
+              const double aFirst = aSavedCurve.FirstParameter();
+              const double aLast  = aSavedCurve.LastParameter();
+              if (aUArc > aFirst + Precision::PConfusion()
+                  && aUArc < aLast - Precision::PConfusion())
+              {
+                CPopArc.SetArc(std::max(saveCPopArc.Tolerance(), std::sqrt(aBestSqD)),
+                               aSavedArc,
+                               aUArc,
+                               saveCPopArc.TransitionOnArc());
+              }
+            }
+          }
+        }
+      }
     }
   }
   else
@@ -1491,8 +1560,6 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
 
     Udeb = zob3d->FirstParameter();
     Ufin = zob3d->LastParameter();
-    TopOpeBRepDS_Curve Zob(zob3d, tolreached);
-    int                IZob = DStr.AddCurve(Zob);
 
     // it is determined if Fop has an edge of sewing
     // it is determined if the curve has an intersection with the edge of sewing
@@ -1528,6 +1595,194 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
         }
       }
     }
+
+    bool                             aHasOuterOverlap = false;
+    bool                             aFullEdgeOverlap = false;
+    double                           aUendOnOutEdge   = 0.0;
+    TopoDS_Vertex                    aVsplit;
+    double                           aUsplit = 0.0;
+    TopoDS_Edge                      aOutEdge;
+    TopoDS_Edge                      aOutEdgeFwd;
+    TopoDS_Face                      aFadjFwd;
+    occ::handle<Geom2d_Curve>        aHcAdj;
+    TopAbs_Orientation               aOriEoutInAdj = TopAbs_FORWARD;
+
+    if (!intcouture && ((CPopArc.IsOnArc() && !CPopArc.Arc().IsSame(Arcprol)) || CPopArc.IsVertex()))
+    {
+      GeomAdaptor_Curve aZobAdaptor(zob3d, Udeb, Ufin);
+      auto              aFindInteriorSplit = [&](const TopoDS_Vertex& theV, double& theU) -> bool {
+        if (theV.IsNull())
+        {
+          return false;
+        }
+        const gp_Pnt aPt   = BRep_Tool::Pnt(theV);
+        const double aTolV = std::max(10.0 * tolapp3d, BRep_Tool::Tolerance(theV));
+        Extrema_ExtPC aExt(aPt, aZobAdaptor);
+        if (!aExt.IsDone() || aExt.NbExt() == 0)
+        {
+          return false;
+        }
+        int    aBest  = 0;
+        double aMinSq = RealLast();
+        for (int aK = 1; aK <= aExt.NbExt(); ++aK)
+        {
+          if (aExt.SquareDistance(aK) < aMinSq)
+          {
+            aMinSq = aExt.SquareDistance(aK);
+            aBest  = aK;
+          }
+        }
+        if (aBest == 0 || aMinSq > aTolV * aTolV)
+        {
+          return false;
+        }
+        const double aU = aExt.Point(aBest).Parameter();
+        if (aU > Udeb + 10.0 * tolapp3d && aU < Ufin - 10.0 * tolapp3d)
+        {
+          theU = aU;
+          return true;
+        }
+        return false;
+      };
+
+      auto aTryOuterOverlapEdge = [&](const TopoDS_Edge& theCandEdge,
+                                      const bool         theIsFullEdge,
+                                      const double       theEndParamOnEdge) -> bool {
+        if (theCandEdge.IsNull() || theCandEdge.IsSame(Arcprol) || BRep_Tool::Degenerated(theCandEdge))
+        {
+          return false;
+        }
+        TopoDS_Edge   aCandFwd = TopoDS::Edge(theCandEdge.Oriented(TopAbs_FORWARD));
+        TopoDS_Vertex aVf, aVl;
+        TopExp::Vertices(aCandFwd, aVf, aVl);
+
+        double     aUfSplit = 0.0, aUlSplit = 0.0;
+        const bool aHitVf = aFindInteriorSplit(aVf, aUfSplit);
+        const bool aHitVl = aFindInteriorSplit(aVl, aUlSplit);
+        if (aHitVf == aHitVl)
+        {
+          return false;
+        }
+
+        TopoDS_Vertex aCandVsplit = aHitVf ? aVf : aVl;
+        const double  aCandUsplit = aHitVf ? aUfSplit : aUlSplit;
+
+        BRepAdaptor_Curve aOutCurve(aCandFwd);
+        const gp_Pnt      aPmid = zob3d->Value(0.5 * (aCandUsplit + Ufin));
+        Extrema_ExtPC     aExtMid(aPmid, aOutCurve);
+        const double      aTolE = std::max(10.0 * tolapp3d, BRep_Tool::Tolerance(aCandFwd));
+        if (!aExtMid.IsDone() || aExtMid.NbExt() == 0)
+        {
+          return false;
+        }
+        int    aBest  = 0;
+        double aMinSq = RealLast();
+        for (int aK = 1; aK <= aExtMid.NbExt(); ++aK)
+        {
+          if (aExtMid.SquareDistance(aK) < aMinSq)
+          {
+            aMinSq = aExtMid.SquareDistance(aK);
+            aBest  = aK;
+          }
+        }
+        if (aBest == 0 || aMinSq > aTolE * aTolE)
+        {
+          return false;
+        }
+        const double aUmid    = aExtMid.Point(aBest).Parameter();
+        const double aUsplitE = BRep_Tool::Parameter(aCandVsplit, aCandFwd);
+        const double aLo      = std::min(aUsplitE, theEndParamOnEdge);
+        const double aHi      = std::max(aUsplitE, theEndParamOnEdge);
+        if (aUmid < aLo - Precision::PConfusion() || aUmid > aHi + Precision::PConfusion())
+        {
+          return false;
+        }
+
+        TopoDS_Face aFadj;
+        for (NCollection_List<TopoDS_Shape>::Iterator aItAdj(myEFMap(aCandFwd)); aItAdj.More();
+             aItAdj.Next())
+        {
+          const TopoDS_Face& aCand = TopoDS::Face(aItAdj.Value());
+          if (!aCand.IsSame(Fop) && !aCand.IsSame(Fv) && !aCand.IsSame(Fad))
+          {
+            aFadj = aCand;
+            break;
+          }
+        }
+        if (aFadj.IsNull())
+        {
+          return false;
+        }
+
+        TopoDS_Face aCandFadjFwd = aFadj;
+        aCandFadjFwd.Orientation(TopAbs_FORWARD);
+        double                    aEf = 0.0, aEl = 0.0;
+        occ::handle<Geom2d_Curve> aCandHcAdj =
+          BRep_Tool::CurveOnSurface(aCandFwd, aCandFadjFwd, aEf, aEl);
+        if (aCandHcAdj.IsNull())
+        {
+          return false;
+        }
+
+        TopAbs_Orientation aCandOri = TopAbs_FORWARD;
+        bool               aFoundE  = false;
+        for (TopExp_Explorer aExAdj(aCandFadjFwd, TopAbs_EDGE); aExAdj.More(); aExAdj.Next())
+        {
+          if (aCandFwd.IsSame(aExAdj.Current()))
+          {
+            aCandOri = aExAdj.Current().Orientation();
+            aFoundE  = true;
+            break;
+          }
+        }
+        if (!aFoundE)
+        {
+          return false;
+        }
+
+        aOutEdge         = theCandEdge;
+        aOutEdgeFwd      = aCandFwd;
+        aVsplit          = aCandVsplit;
+        aUsplit          = aCandUsplit;
+        aFadjFwd         = aCandFadjFwd;
+        aHcAdj           = aCandHcAdj;
+        aOriEoutInAdj    = aCandOri;
+        aUendOnOutEdge   = theEndParamOnEdge;
+        aFullEdgeOverlap = theIsFullEdge;
+        if (!theIsFullEdge)
+        {
+          const TopAbs_Orientation aExpectedTrans =
+            aVsplit.IsSame(aVf) ? TopAbs_FORWARD : TopAbs_REVERSED;
+          CPopArc.SetArc(CPopArc.Tolerance(),
+                         aOutEdge,
+                         theEndParamOnEdge,
+                         aExpectedTrans);
+        }
+        return true;
+      };
+
+      if (!CPopArc.IsVertex() && CPopArc.IsOnArc())
+      {
+        aHasOuterOverlap = aTryOuterOverlapEdge(CPopArc.Arc(), false, CPopArc.ParameterOnArc());
+      }
+      else if (CPopArc.IsVertex())
+      {
+        const TopoDS_Vertex& aEndVtx = CPopArc.Vertex();
+        for (TopExp_Explorer aExOp(Fop, TopAbs_EDGE); aExOp.More() && !aHasOuterOverlap; aExOp.Next())
+        {
+          const TopoDS_Edge& aCandE = TopoDS::Edge(aExOp.Current());
+          TopoDS_Vertex      aVa, aVb;
+          TopExp::Vertices(aCandE, aVa, aVb);
+          if (aEndVtx.IsSame(aVa) || aEndVtx.IsSame(aVb))
+          {
+            const TopoDS_Edge aCandFwd = TopoDS::Edge(aCandE.Oriented(TopAbs_FORWARD));
+            const double      aParEnd  = BRep_Tool::Parameter(aEndVtx, aCandFwd);
+            aHasOuterOverlap           = aTryOuterOverlapEdge(aCandE, true, aParEnd);
+          }
+        }
+      }
+    }
+
     if (intcouture)
     {
 
@@ -1583,8 +1838,112 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
       interfprol = ChFi3d_FilPointInDS(TopAbs_REVERSED, Icurv2, icc, Ufin);
       DStr.ChangeCurveInterferences(Icurv2).Append(interfprol);
     }
+    else if (aHasOuterOverlap)
+    {
+      occ::handle<Geom_TrimmedCurve> aCurvIn = new Geom_TrimmedCurve(zob3d, Udeb, aUsplit);
+      occ::handle<Geom_TrimmedCurve> aCurvOv = new Geom_TrimmedCurve(zob3d, aUsplit, Ufin);
+      const int aIcurvIn = DStr.AddCurve(TopOpeBRepDS_Curve(aCurvIn, tolreached));
+      const int aIcurvOv = DStr.AddCurve(TopOpeBRepDS_Curve(aCurvOv, tolreached));
+
+      occ::handle<Geom2d_Curve> aC2dInV  = new Geom2d_TrimmedCurve(zob2dv, Udeb, aUsplit);
+      occ::handle<Geom2d_Curve> aC2dOvV  = new Geom2d_TrimmedCurve(zob2dv, aUsplit, Ufin);
+      occ::handle<Geom2d_Curve> aC2dInOp = new Geom2d_TrimmedCurve(zob2dop, Udeb, aUsplit);
+
+      const double              aUsplitE = BRep_Tool::Parameter(aVsplit, aOutEdgeFwd);
+      const gp_Pnt2d            aUVsplit = aHcAdj->Value(aUsplitE);
+      const gp_Pnt2d            aUVend   = aHcAdj->Value(aUendOnOutEdge);
+      occ::handle<Geom2d_Curve> aC2dOvAdj;
+      double                    aTolAdj = tolapp3d;
+      ChFi3d_ComputePCurv(aCurvOv,
+                          aUVsplit,
+                          aUVend,
+                          aC2dOvAdj,
+                          BRep_Tool::Surface(aFadjFwd),
+                          aUsplit,
+                          Ufin,
+                          tolapp3d,
+                          aTolAdj);
+      DStr.ChangeCurve(aIcurvOv).Tolerance(std::max(DStr.Curve(aIcurvOv).Tolerance(), aTolAdj));
+
+      const gp_Vec      aDzob = aCurvOv->DN(0.5 * (aUsplit + Ufin), 1);
+      BRepAdaptor_Curve aBaEout(aOutEdgeFwd);
+      const gp_Vec      aDeout = aBaEout.DN(0.5 * (aUsplitE + aUendOnOutEdge), 1);
+      const TopAbs_Orientation aEtAdj =
+        (aDzob.Dot(aDeout) > 0.0) ? aOriEoutInAdj : TopAbs::Reverse(aOriEoutInAdj);
+
+      // Interference on Fv: both interior and overlapping segments
+      const TopAbs_Orientation aEtV = TopAbs::Reverse(TopAbs::Compose(OVtx, OArcprolv));
+      DStr.ChangeShapeInterferences(IShape).Append(
+        ChFi3d_FilCurveInDS(aIcurvIn, IShape, aC2dInV, aEtV));
+      DStr.ChangeShapeInterferences(IShape).Append(
+        ChFi3d_FilCurveInDS(aIcurvOv, IShape, aC2dOvV, aEtV));
+
+      // Interference on Fop: interior segment only
+      const int                aIop  = DStr.AddShape(Fop);
+      const TopAbs_Orientation aEtOp = TopAbs::Reverse(TopAbs::Compose(OVtx, OArcprolop));
+      DStr.ChangeShapeInterferences(aIop).Append(
+        ChFi3d_FilCurveInDS(aIcurvIn, aIop, aC2dInOp, aEtOp));
+
+      // Interference on adjacent face: overlapping segment only
+      const int aIadj = DStr.AddShape(aFadjFwd);
+      DStr.ChangeShapeInterferences(aIadj).Append(
+        ChFi3d_FilCurveInDS(aIcurvOv, aIadj, aC2dOvAdj, aEtAdj));
+
+      // Curve point interferences
+      const int aIVsplit = DStr.AddShape(aVsplit);
+      const int aIcc     = stripe->IndexPoint(isfirst, IFopArc);
+      DStr.ChangeCurveInterferences(aIcurvIn).Append(
+        ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIcurvIn, IVtx, Udeb));
+      DStr.ChangeCurveInterferences(aIcurvIn).Append(
+        ChFi3d_FilVertexInDS(TopAbs_REVERSED, aIcurvIn, aIVsplit, aUsplit));
+      DStr.ChangeCurveInterferences(aIcurvOv).Append(
+        ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIcurvOv, aIVsplit, aUsplit));
+      DStr.ChangeCurveInterferences(aIcurvOv).Append(
+        ChFi3d_FilPointInDS(TopAbs_REVERSED, aIcurvOv, aIcc, Ufin, CPopArc.IsVertex()));
+
+      if (aFullEdgeOverlap)
+      {
+        const int aIOutE = DStr.AddShape(aOutEdgeFwd);
+        NCollection_List<occ::handle<TopOpeBRepDS_Interference>>& aLIOut =
+          DStr.ChangeShapeInterferences(aIOutE);
+        for (TopExp_Explorer aExOv(aOutEdgeFwd, TopAbs_VERTEX); aExOv.More(); aExOv.Next())
+        {
+          const TopoDS_Vertex& aVv   = TopoDS::Vertex(aExOv.Current());
+          const int            aIVv  = DStr.AddShape(aVv);
+          const double         aParV = BRep_Tool::Parameter(aVv, aOutEdgeFwd);
+          bool aAlreadyIn = false;
+          for (NCollection_List<occ::handle<TopOpeBRepDS_Interference>>::Iterator aItLi(aLIOut);
+               aItLi.More();
+               aItLi.Next())
+          {
+            if (aItLi.Value()->GeometryType() == TopOpeBRepDS_VERTEX
+                && aItLi.Value()->Geometry() == aIVv)
+            {
+              aAlreadyIn = true;
+              break;
+            }
+          }
+          if (!aAlreadyIn)
+          {
+            aLIOut.Append(
+              ChFi3d_FilVertexInDS(TopAbs::Reverse(aVv.Orientation()), aIOutE, aIVv, aParV));
+          }
+        }
+      }
+
+      if (IFopArc == 1)
+      {
+        box1.Add(zob3d->Value(Ufin));
+      }
+      else
+      {
+        box2.Add(zob3d->Value(Ufin));
+      }
+    }
     else
     {
+      TopOpeBRepDS_Curve Zob(zob3d, tolreached);
+      int                IZob = DStr.AddCurve(Zob);
       Et = TopAbs::Reverse(TopAbs::Compose(OVtx, OArcprolv));
       occ::handle<TopOpeBRepDS_SurfaceCurveInterference> InterFv =
         ChFi3d_FilCurveInDS(IZob, IShape, zob2dv, Et);
@@ -1605,7 +1964,7 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
 #endif
       DStr.ChangeCurveInterferences(IZob).Append(interfprol);
       int icc    = stripe->IndexPoint(isfirst, IFopArc);
-      interfprol = ChFi3d_FilPointInDS(TopAbs_REVERSED, IZob, icc, Ufin);
+      interfprol = ChFi3d_FilPointInDS(TopAbs_REVERSED, IZob, icc, Ufin, CPopArc.IsVertex());
       DStr.ChangeCurveInterferences(IZob).Append(interfprol);
 #ifdef VARIANT1
       {

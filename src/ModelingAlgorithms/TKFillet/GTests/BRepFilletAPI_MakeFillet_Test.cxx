@@ -13,7 +13,10 @@
 
 #include <cmath>
 
+#include <Bnd_Box.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
+#include <BRepBndLib.hxx>
 #include <BRepAlgoAPI_BooleanOperation.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
@@ -532,4 +535,96 @@ TEST(BRepFilletAPI_MakeFilletTest, OCC426_RevolveFuseUnifyFillet)
   GProp_GProps aResultProps;
   BRepGProp::SurfaceProperties(aResult, aResultProps);
   EXPECT_NEAR(aResultProps.Mass(), 7507.61, 7507.61 * 0.001) << "Surface area mismatch";
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, OnSameCornerOuterWireSplit)
+{
+  // Build a large base plate x in [-80, 20], y in [-50, 80], z in [-4, 0],
+  // a raised block x in [-20, 0], y in [0, 30], z in [0, 25],
+  // and a stepped tab extending past x = 20 on y in [0, 30], z in [-4, 0].
+  BRepPrimAPI_MakeBox aBigBase(gp_Pnt(-80.0, -50.0, -4.0), gp_Pnt(20.0, 80.0, 0.0));
+  BRepPrimAPI_MakeBox aLeftBlock(gp_Pnt(-20.0, 0.0, 0.0), gp_Pnt(0.0, 30.0, 25.0));
+
+  BRepBuilderAPI_MakePolygon aTabPoly;
+  aTabPoly.Add(gp_Pnt(10.0, 0.0, 0.0));
+  aTabPoly.Add(gp_Pnt(25.0, 0.0, 0.0));
+  aTabPoly.Add(gp_Pnt(25.0, 10.5, 0.0));
+  aTabPoly.Add(gp_Pnt(40.0, 10.5, 0.0));
+  aTabPoly.Add(gp_Pnt(40.0, 20.5, 0.0));
+  aTabPoly.Add(gp_Pnt(30.0, 20.5, 0.0));
+  aTabPoly.Add(gp_Pnt(30.0, 30.0, 0.0));
+  aTabPoly.Add(gp_Pnt(10.0, 30.0, 0.0));
+  aTabPoly.Close();
+  ASSERT_TRUE(aTabPoly.IsDone());
+
+  BRepBuilderAPI_MakeFace aTabFace(aTabPoly.Wire());
+  ASSERT_TRUE(aTabFace.IsDone());
+  BRepPrimAPI_MakePrism aTabPrism(aTabFace.Face(), gp_Vec(0.0, 0.0, -4.0));
+  ASSERT_TRUE(aTabPrism.IsDone());
+
+  BRepAlgoAPI_Fuse aFuse1(aBigBase.Shape(), aLeftBlock.Shape());
+  ASSERT_TRUE(aFuse1.IsDone());
+  BRepAlgoAPI_Fuse aFuse2(aFuse1.Shape(), aTabPrism.Shape());
+  ASSERT_TRUE(aFuse2.IsDone());
+
+  ShapeUpgrade_UnifySameDomain aUnify(aFuse2.Shape(), true, true, false);
+  aUnify.Build();
+  const TopoDS_Shape& aBase = aUnify.Shape();
+  ASSERT_TRUE(BRepCheck_Analyzer(aBase).IsValid());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+  const double aBaseVol = aBaseProps.Mass();
+
+  // Locate spine edge (0, 0, 0) -> (0, 30, 0)
+  TopoDS_Edge aSpineEdge;
+  for (TopExp_Explorer aExp(aBase, TopAbs_EDGE); aExp.More(); aExp.Next())
+  {
+    const TopoDS_Edge& aE = TopoDS::Edge(aExp.Current());
+    TopoDS_Vertex      aV1, aV2;
+    TopExp::Vertices(aE, aV1, aV2);
+    const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+    const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+    if (std::abs(aP1.X()) < 1e-6 && std::abs(aP2.X()) < 1e-6 && std::abs(aP1.Z()) < 1e-6
+        && std::abs(aP2.Z()) < 1e-6 && std::abs(std::min(aP1.Y(), aP2.Y())) < 1e-6
+        && std::abs(std::max(aP1.Y(), aP2.Y()) - 30.0) < 1e-6)
+    {
+      aSpineEdge = aE;
+      break;
+    }
+  }
+  ASSERT_FALSE(aSpineEdge.IsNull());
+
+  const double aRadii[]     = {19.0, 20.0, 21.0, 24.9};
+  const int    aExpZ0Cnt[]  = {1, 1, 2, 2};
+  for (int i = 0; i < 4; ++i)
+  {
+    const double aR = aRadii[i];
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.Add(aR, aSpineEdge);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "Fillet failed for R=" << aR;
+
+    const TopoDS_Shape& aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << "Invalid shape for R=" << aR;
+
+    int aZ0Count = 0;
+    for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+    {
+      Bnd_Box aBox;
+      BRepBndLib::Add(aFExp.Current(), aBox);
+      double aXmin, aYmin, aZmin, aXmax, aYmax, aZmax;
+      aBox.Get(aXmin, aYmin, aZmin, aXmax, aYmax, aZmax);
+      if (std::abs(aZmin) < 1e-3 && std::abs(aZmax) < 1e-3)
+      {
+        ++aZ0Count;
+      }
+    }
+    EXPECT_EQ(aZ0Count, aExpZ0Cnt[i]) << "Unexpected z=0 face count for R=" << aR;
+
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    const double aExpVol = aBaseVol + 30.0 * aR * aR * (1.0 - M_PI / 4.0);
+    EXPECT_NEAR(aResProps.Mass(), aExpVol, 1e-2) << "Volume mismatch for R=" << aR;
+  }
 }
