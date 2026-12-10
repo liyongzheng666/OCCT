@@ -3443,10 +3443,58 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
   const gp_Pnt        aP2First = aP2.Translated(aU2First * gp_Vec(aAxisCyl));
   const gp_Pnt        aP2Last  = aP2.Translated(aU2Last * gp_Vec(aAxisCyl));
 
-  fillCliffCommonPoint(aF1, aP1First, aAxisCyl, aVecTransl1, aVFirst, theTol3d, theData->ChangeVertexFirstOnS1());
-  fillCliffCommonPoint(aF1, aP1Last, aAxisCyl, aVecTransl1, aVLast, theTol3d, theData->ChangeVertexLastOnS1());
-  fillCliffCommonPoint(aF2, aP2First, aAxisCyl, aVecTransl2, aVFirst, theTol3d, theData->ChangeVertexFirstOnS2());
-  fillCliffCommonPoint(aF2, aP2Last, aAxisCyl, aVecTransl2, aVLast, theTol3d, theData->ChangeVertexLastOnS2());
+  const bool aFirstOverhang =
+    thePlan.HasOverhang && !thePlan.Spans.IsEmpty()
+    && thePlan.Spans.First().Kind == ChFi3d_SpanNotchOverhang;
+  const bool aLastOverhang =
+    thePlan.HasOverhang && !thePlan.Spans.IsEmpty()
+    && thePlan.Spans.Last().Kind == ChFi3d_SpanNotchOverhang;
+
+  if (aFirstOverhang && thePlan.CliffSide == 1)
+  {
+    theData->ChangeVertexFirstOnS1().Reset();
+    theData->ChangeVertexFirstOnS1().SetPoint(thePlan.Spans.First().WallLineOrigin);
+    theData->ChangeVertexFirstOnS1().SetTolerance(theTol3d);
+  }
+  else
+  {
+    fillCliffCommonPoint(aF1, aP1First, aAxisCyl, aVecTransl1, aVFirst, theTol3d, theData->ChangeVertexFirstOnS1());
+  }
+
+  if (aLastOverhang && thePlan.CliffSide == 1)
+  {
+    theData->ChangeVertexLastOnS1().Reset();
+    theData->ChangeVertexLastOnS1().SetPoint(
+      thePlan.Spans.Last().WallLineOrigin.Translated(aSpineLen * gp_Vec(aAxisCyl)));
+    theData->ChangeVertexLastOnS1().SetTolerance(theTol3d);
+  }
+  else
+  {
+    fillCliffCommonPoint(aF1, aP1Last, aAxisCyl, aVecTransl1, aVLast, theTol3d, theData->ChangeVertexLastOnS1());
+  }
+
+  if (aFirstOverhang && thePlan.CliffSide == 2)
+  {
+    theData->ChangeVertexFirstOnS2().Reset();
+    theData->ChangeVertexFirstOnS2().SetPoint(thePlan.Spans.First().WallLineOrigin);
+    theData->ChangeVertexFirstOnS2().SetTolerance(theTol3d);
+  }
+  else
+  {
+    fillCliffCommonPoint(aF2, aP2First, aAxisCyl, aVecTransl2, aVFirst, theTol3d, theData->ChangeVertexFirstOnS2());
+  }
+
+  if (aLastOverhang && thePlan.CliffSide == 2)
+  {
+    theData->ChangeVertexLastOnS2().Reset();
+    theData->ChangeVertexLastOnS2().SetPoint(
+      thePlan.Spans.Last().WallLineOrigin.Translated(aSpineLen * gp_Vec(aAxisCyl)));
+    theData->ChangeVertexLastOnS2().SetTolerance(theTol3d);
+  }
+  else
+  {
+    fillCliffCommonPoint(aF2, aP2Last, aAxisCyl, aVecTransl2, aVLast, theTol3d, theData->ChangeVertexLastOnS2());
+  }
 
   return true;
 }

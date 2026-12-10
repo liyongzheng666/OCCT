@@ -138,6 +138,38 @@ gp_Dir computePlanarSolidNormal(const gp_Pln& thePln, const TopoDS_Face& theFace
   return aN;
 }
 
+//! Finds the vertex of <theEdge> whose projection onto line (thePv, theAxis) is closest to theVTarget.
+TopoDS_Vertex findVertexAtV(const TopoDS_Edge& theEdge,
+                            const gp_Pnt&      thePv,
+                            const gp_Dir&      theAxis,
+                            const double       theVTarget,
+                            const double       theTol)
+{
+  if (theEdge.IsNull())
+  {
+    return TopoDS_Vertex();
+  }
+  TopoDS_Vertex aVa, aVb;
+  TopExp::Vertices(theEdge, aVa, aVb);
+  TopoDS_Vertex aBest;
+  double        aBestDist = RealLast();
+  for (const TopoDS_Vertex& aV : {aVa, aVb})
+  {
+    if (aV.IsNull())
+    {
+      continue;
+    }
+    const double aU = gp_Vec(thePv, BRep_Tool::Pnt(aV)).Dot(gp_Vec(theAxis));
+    const double aD = std::abs(aU - theVTarget);
+    if (aD < aBestDist && aD <= theTol)
+    {
+      aBestDist = aD;
+      aBest     = aV;
+    }
+  }
+  return aBest;
+}
+
 } // namespace
 
 //=================================================================================================
@@ -537,10 +569,22 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       aEligible.swap(aOnlyExp);
     }
 
-    // Selection policies: MinDist (default) and MaxLength.
-    int    aBestIdx  = aEligible.front();
-    double aBestDist = RealLast();
-    double aBestLen  = -1.0;
+    // Pure KeepSurface mode (when not forced by Explicit): always keep the unclamped
+    // free rolling ball d_free and trim overhanging walls via ov_notch extension
+    // (aligned with SolidWorks KeepSurface on G4_02 and G4_04).
+    if (!aAnyExplicit && thePolicy == ChFi3d_CliffSelectKeepSurface)
+    {
+      aIsClamped[s] = false;
+      aGovDist[s]   = aDFree;
+      aGovIdx[s]    = aEligible.front();
+      continue;
+    }
+
+    // Standard selection policies: MinDist, MaxLength, LengthAndDist (swept overflow area).
+    int    aBestIdx   = aEligible.front();
+    double aBestScore = -1.0;
+    double aBestDist  = RealLast();
+    double aBestLen   = -1.0;
 
     for (int idx : aEligible)
     {
@@ -556,12 +600,24 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
           aBetter = true;
         }
       }
-      else // ChFi3d_CliffSelectMaxLength
+      else if (thePolicy == ChFi3d_CliffSelectMaxLength)
       {
         if (aLen > aBestLen + aTol
             || (std::abs(aLen - aBestLen) <= aTol && aC.DistMin < aBestDist))
         {
           aBetter = true;
+        }
+      }
+      else // ChFi3d_CliffSelectLengthAndDist (retained fillet footprint area L * min(d, d_free))
+      {
+        const double aEffD   = std::min(aC.DistMin, aDFree);
+        const double aScore  = aLen * aEffD;
+        const double aTieTol = 1.e-6 * std::max(1.0, std::max(aScore, aBestScore));
+        if (aScore > aBestScore + aTieTol
+            || (std::abs(aScore - aBestScore) <= aTieTol && aC.DistMin > aBestDist))
+        {
+          aBetter    = true;
+          aBestScore = aScore;
         }
       }
 
@@ -670,6 +726,356 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   thePlan.GoverningEdge             = aWin.Edge;
   thePlan.SupportFace               = aWin.SupportFace;
   thePlan.OuterFace                 = aWin.OuterFace;
+
+  // Stage 3: Build ordered Spans and Risers along the spine for ov_notch overhang trimming.
+  // Compute exact cylinder frame matching ChFi3d_MakeCliffKPart (u = 0 on S1, u = aCylAng on S2).
+  gp_Pnt aP1, aP2, aCenter;
+  if (thePlan.CliffSide == 1)
+  {
+    aP1 = thePlan.CliffRefPoint;
+    double aU, aV;
+    ElSLib::PlaneParameters(aPl2.Position(), aP1, aU, aV);
+    const gp_Pnt aQ      = ElSLib::PlaneValue(aU, aV, aPl2.Position());
+    const double aDPerp  = gp_Vec(aQ, aP1).Dot(gp_Vec(aD2));
+    const double aDeltaS = std::sqrt(2.0 * aDPerp * theRadius - aDPerp * aDPerp);
+    aP2                  = aQ.Translated(aDeltaS * gp_Vec(aVecTransl2));
+    aCenter              = aP2.Translated(theRadius * gp_Vec(aD2));
+  }
+  else
+  {
+    aP2 = thePlan.CliffRefPoint;
+    double aU, aV;
+    ElSLib::PlaneParameters(aPl1.Position(), aP2, aU, aV);
+    const gp_Pnt aQ      = ElSLib::PlaneValue(aU, aV, aPl1.Position());
+    const double aDPerp  = gp_Vec(aQ, aP2).Dot(gp_Vec(aD1));
+    const double aDeltaS = std::sqrt(2.0 * aDPerp * theRadius - aDPerp * aDPerp);
+    aP1                  = aQ.Translated(aDeltaS * gp_Vec(aVecTransl1));
+    aCenter              = aP1.Translated(theRadius * gp_Vec(aD1));
+  }
+
+  const gp_Vec aVto1(aCenter, aP1);
+  const gp_Vec aVto2(aCenter, aP2);
+  const double aCylAng = aVto1.Angle(aVto2);
+  const gp_Dir aCylX(aVto1);
+  gp_Ax3       aCylAx3(aCenter, aAxis, aCylX);
+  if (aCylAx3.YDirection().Dot(gp_Dir(aVto2)) < 0.0)
+  {
+    aCylAx3.YReverse();
+  }
+  const gp_Dir aCylY       = aCylAx3.YDirection();
+  const double aUCliffBase = (thePlan.CliffSide == 1) ? 0.0 : aCylAng;
+  const gp_Dir aDSup       = (thePlan.CliffSide == 1) ? aD1 : aD2;
+  const gp_Pln aPlSup      = (thePlan.CliffSide == 1) ? aPl1 : aPl2;
+  const double aDContact   = thePlan.GoverningDist;
+  const double aSpanTol    = std::max(10.0 * theTol3d, 1.e-3);
+
+  // Guardrail 4: Reject if any non-cliff obstacle on the support face (inner hole/slot,
+  // raised boss, re-entry hook wall, or oblique/curved outer wall) intrudes strictly
+  // inside the swept fillet footprint [0, aSpineLen] x [0, aDContact].
+  for (int i = 1; i <= thePlan.Candidates.Length(); ++i)
+  {
+    const ChFi3d_CliffCandidate& aC = thePlan.Candidates.Value(i);
+    if (aC.SupportSide != thePlan.CliffSide || aC.Kind != ChFi3d_EdgeNotch)
+    {
+      continue;
+    }
+    const double aV0 = std::max(0.0, aC.RawUFirst - aFirstPar);
+    const double aV1 = std::min(aSpineLen, aC.RawULast - aFirstPar);
+    if (aV1 - aV0 > aSpanTol && aC.DistMin < aDContact - aSpanTol)
+    {
+      thePlan.IsRadiusTooLarge = true;
+      return true;
+    }
+  }
+
+  std::vector<ChFi3d_CliffSpan> aRawSpans;
+  for (int i = 1; i <= thePlan.Candidates.Length(); ++i)
+  {
+    const ChFi3d_CliffCandidate& aC = thePlan.Candidates.Value(i);
+    if (aC.SupportSide != thePlan.CliffSide || aC.Kind != ChFi3d_EdgeCliff)
+    {
+      continue;
+    }
+    if (aC.DistMin > aDContact + aSpanTol || aC.DistMin <= aSpanTol)
+    {
+      continue;
+    }
+    const double aV0 = std::max(0.0, aC.RawUFirst - aFirstPar);
+    const double aV1 = std::min(aSpineLen, aC.RawULast - aFirstPar);
+    if (aV1 - aV0 <= aSpanTol)
+    {
+      continue;
+    }
+
+    if (aC.DistMin < aDContact - aSpanTol)
+    {
+      // Overhanging narrow wall: must be planar and parallel to spine (vertical or drafted).
+      if (aC.OuterFace.IsNull())
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+      BRepAdaptor_Surface aWallSurf(aC.OuterFace, false);
+      if (aWallSurf.GetType() != GeomAbs_Plane)
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+      const gp_Pln aPlWall = aWallSurf.Plane();
+      const gp_Dir aNWall  = aPlWall.Axis().Direction();
+      if (std::abs(aNWall.Dot(aAxis)) > 1.e-4)
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+
+      // Solve A cos(u) + B sin(u) = C on cylinder cross-section.
+      const double aA = theRadius * aNWall.Dot(aCylX);
+      const double aB = theRadius * aNWall.Dot(aCylY);
+      const double aCval = gp_Vec(aCenter, aPlWall.Location()).Dot(gp_Vec(aNWall));
+      const double aM = std::hypot(aA, aB);
+      if (aM <= Precision::Confusion() || std::abs(aCval) > aM + aSpanTol)
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+      const double aRatio = std::max(-1.0, std::min(1.0, aCval / aM));
+      const double aPhi   = std::atan2(aB, aA);
+      const double aDelta = std::acos(aRatio);
+      const double aRoots[2] = {aPhi + aDelta, aPhi - aDelta};
+
+      bool   aFoundRoot = false;
+      double aBestU     = 0.0;
+      double aBestDistU = RealLast();
+      gp_Pnt aBestPt;
+
+      for (double aR : aRoots)
+      {
+        while (aR < 0.0)
+        {
+          aR += 2.0 * M_PI;
+        }
+        while (aR >= 2.0 * M_PI)
+        {
+          aR -= 2.0 * M_PI;
+        }
+        if (aR <= Precision::Angular() || aR >= aCylAng - Precision::Angular())
+        {
+          continue;
+        }
+        const gp_Pnt aPt = aCenter.Translated(theRadius * std::cos(aR) * gp_Vec(aCylX)
+                                              + theRadius * std::sin(aR) * gp_Vec(aCylY));
+        double       aUs, aVs;
+        ElSLib::PlaneParameters(aPlSup.Position(), aPt, aUs, aVs);
+        const gp_Pnt aPtOnSup = ElSLib::PlaneValue(aUs, aVs, aPlSup.Position());
+        const double aHeight  = gp_Vec(aPtOnSup, aPt).Dot(gp_Vec(aDSup));
+        if (aHeight <= aSpanTol)
+        {
+          continue;
+        }
+        const double aDistFromCliff = std::abs(aR - aUCliffBase);
+        if (aDistFromCliff < aBestDistU)
+        {
+          aFoundRoot = true;
+          aBestDistU = aDistFromCliff;
+          aBestU     = aR;
+          aBestPt    = aPt;
+        }
+      }
+
+      if (!aFoundRoot)
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+
+      ChFi3d_CliffSpan aSp;
+      aSp.Kind           = ChFi3d_SpanNotchOverhang;
+      aSp.V0             = aV0;
+      aSp.V1             = aV1;
+      aSp.LocalDist      = aC.DistMin;
+      aSp.UWall          = aBestU;
+      aSp.WallLineOrigin = aBestPt;
+      aSp.WallEdge       = aC.Edge;
+      aSp.WallFace       = aC.OuterFace;
+      aRawSpans.push_back(aSp);
+    }
+    else
+    {
+      ChFi3d_CliffSpan aSp;
+      aSp.Kind           = ChFi3d_SpanCliffExact;
+      aSp.V0             = aV0;
+      aSp.V1             = aV1;
+      aSp.LocalDist      = aC.DistMin;
+      aSp.UWall          = aUCliffBase;
+      aSp.WallLineOrigin = thePlan.CliffRefPoint;
+      aSp.WallEdge       = aC.Edge;
+      aSp.WallFace       = aC.OuterFace;
+      aRawSpans.push_back(aSp);
+    }
+  }
+
+  std::sort(aRawSpans.begin(),
+            aRawSpans.end(),
+            [](const ChFi3d_CliffSpan& a, const ChFi3d_CliffSpan& b) { return a.V0 < b.V0; });
+
+  // Build complete ordered partition of [0, aSpineLen],
+  // filling verified interior gaps with SpanFloorInterior.
+  TopoDS_Face aFSupFwd = aFaces[thePlan.CliffSide - 1];
+  aFSupFwd.Orientation(TopAbs_FORWARD);
+  const gp_Dir&           aVtSup = aTrans[thePlan.CliffSide - 1];
+  BRepTopAdaptor_FClass2d aSupClass(aFSupFwd, std::max(theTol3d, 1.e-5));
+  auto isInteriorFloorGap = [&](const double theV0, const double theV1) -> bool {
+    const double aVMid = 0.5 * (theV0 + theV1);
+    const gp_Pnt aPMid = aPv.Translated(aVMid * gp_Vec(aAxis) + aDContact * gp_Vec(aVtSup));
+    double       aUs = 0.0, aVs = 0.0;
+    ElSLib::PlaneParameters(aPlSup.Position(), aPMid, aUs, aVs);
+    return aSupClass.Perform(gp_Pnt2d(aUs, aVs)) != TopAbs_OUT;
+  };
+
+  double aCurV = 0.0;
+  for (const ChFi3d_CliffSpan& aSp : aRawSpans)
+  {
+    if (aSp.V0 > aCurV + aSpanTol)
+    {
+      if (!isInteriorFloorGap(aCurV, aSp.V0))
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+      ChFi3d_CliffSpan aGap;
+      aGap.Kind           = ChFi3d_SpanFloorInterior;
+      aGap.V0             = aCurV;
+      aGap.V1             = aSp.V0;
+      aGap.LocalDist      = aDContact;
+      aGap.UWall          = aUCliffBase;
+      aGap.WallLineOrigin = thePlan.CliffRefPoint;
+      thePlan.Spans.Append(aGap);
+    }
+    thePlan.Spans.Append(aSp);
+    aCurV = std::max(aCurV, aSp.V1);
+  }
+  if (aSpineLen > aCurV + aSpanTol)
+  {
+    if (!isInteriorFloorGap(aCurV, aSpineLen))
+    {
+      thePlan.IsRadiusTooLarge = true;
+      return true;
+    }
+    ChFi3d_CliffSpan aGap;
+    aGap.Kind           = ChFi3d_SpanFloorInterior;
+    aGap.V0             = aCurV;
+    aGap.V1             = aSpineLen;
+    aGap.LocalDist      = aDContact;
+    aGap.UWall          = aUCliffBase;
+    aGap.WallLineOrigin = thePlan.CliffRefPoint;
+    thePlan.Spans.Append(aGap);
+  }
+
+  thePlan.HasOverhang = false;
+  for (int k = 1; k <= thePlan.Spans.Length(); ++k)
+  {
+    if (thePlan.Spans.Value(k).Kind == ChFi3d_SpanNotchOverhang)
+    {
+      thePlan.HasOverhang = true;
+      break;
+    }
+  }
+
+  // Discover transverse step risers between adjacent spans when any span overhangs.
+  if (thePlan.HasOverhang)
+  {
+    const TopoDS_Face& aFSup = aFaces[thePlan.CliffSide - 1];
+    for (int k = 1; k < thePlan.Spans.Length(); ++k)
+    {
+      const ChFi3d_CliffSpan& aLeft  = thePlan.Spans.Value(k);
+      const ChFi3d_CliffSpan& aRight = thePlan.Spans.Value(k + 1);
+
+      ChFi3d_RiserTransition aRiser;
+      aRiser.SpanIdxLeft  = k;
+      aRiser.SpanIdxRight = k + 1;
+      aRiser.VStep        = aLeft.V1;
+
+      if (aLeft.Kind != ChFi3d_SpanNotchOverhang && aRight.Kind != ChFi3d_SpanNotchOverhang)
+      {
+        aRiser.IsActive = false;
+        thePlan.Risers.Append(aRiser);
+        continue;
+      }
+
+      aRiser.IsActive = true;
+      const double aVtxTol = std::max(20.0 * theTol3d, 1.e-2);
+      if (aLeft.Kind == ChFi3d_SpanNotchOverhang)
+      {
+        aRiser.CornerVtxLeft = findVertexAtV(aLeft.WallEdge, aPv, aAxis, aRiser.VStep, aVtxTol);
+      }
+      if (aRight.Kind == ChFi3d_SpanNotchOverhang)
+      {
+        aRiser.CornerVtxRight = findVertexAtV(aRight.WallEdge, aPv, aAxis, aRiser.VStep, aVtxTol);
+      }
+
+      const TopoDS_Vertex aAnchorV =
+        !aRiser.CornerVtxLeft.IsNull() ? aRiser.CornerVtxLeft : aRiser.CornerVtxRight;
+      if (aAnchorV.IsNull())
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+
+      // Locate transverse step edge on aFSup incident to aAnchorV.
+      for (TopExp_Explorer aEx(aFSup, TopAbs_EDGE); aEx.More(); aEx.Next())
+      {
+        const TopoDS_Edge& aE = TopoDS::Edge(aEx.Current());
+        if (BRep_Tool::Degenerated(aE)
+            || (!aLeft.WallEdge.IsNull() && aE.IsSame(aLeft.WallEdge))
+            || (!aRight.WallEdge.IsNull() && aE.IsSame(aRight.WallEdge)))
+        {
+          continue;
+        }
+        TopoDS_Vertex aVa, aVb;
+        TopExp::Vertices(aE, aVa, aVb);
+        if (!aAnchorV.IsSame(aVa) && !aAnchorV.IsSame(aVb))
+        {
+          continue;
+        }
+        // Check transverse to spine
+        BRepAdaptor_Curve aBC(aE);
+        gp_Pnt            aPm;
+        gp_Vec            aTm;
+        aBC.D1(0.5 * (aBC.FirstParameter() + aBC.LastParameter()), aPm, aTm);
+        if (aTm.SquareMagnitude() > Precision::SquareConfusion()
+            && std::abs(gp_Dir(aTm).Dot(aAxis)) <= THE_STEP_SIN_THRESHOLD)
+        {
+          aRiser.StepEdge = aE;
+          break;
+        }
+      }
+
+      if (aRiser.StepEdge.IsNull() || !theEFMap.Contains(aRiser.StepEdge))
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+      for (NCollection_List<TopoDS_Shape>::Iterator aItF(theEFMap(aRiser.StepEdge)); aItF.More();
+           aItF.Next())
+      {
+        const TopoDS_Face& aCandF = TopoDS::Face(aItF.Value());
+        if (!aCandF.IsSame(aFSup))
+        {
+          aRiser.RiserFace = aCandF;
+          break;
+        }
+      }
+      if (aRiser.RiserFace.IsNull()
+          || BRepAdaptor_Surface(aRiser.RiserFace, false).GetType() != GeomAbs_Plane)
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+
+      thePlan.Risers.Append(aRiser);
+    }
+  }
 
   return true;
 }

@@ -52,7 +52,7 @@ public:
     const ChFiDS_Map&                       theEFMap,
     const double                            theTol3d,
     ChFi3d_CliffPlan&                       thePlan,
-    const ChFi3d_CliffSelectPolicy          thePolicy = ChFi3d_CliffSelectMinDist);
+    const ChFi3d_CliffSelectPolicy          thePolicy = ChFi3d_CliffSelectLengthAndDist);
 };
 
 #endif // _ChFi3d_CliffEdgeFinder_HeaderFile

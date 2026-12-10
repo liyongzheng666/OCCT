@@ -39,6 +39,7 @@
 #include <ChFiDS_Map.hxx>
 #include <ChFiDS_Spine.hxx>
 #include <ElCLib.hxx>
+#include <ElSLib.hxx>
 #include <Extrema_ExtCC.hxx>
 #include <Extrema_ExtPC.hxx>
 #include <Extrema_ExtPS.hxx>
@@ -55,6 +56,8 @@
 #include <Geom_BSplineCurve.hxx>
 #include <Geom_BSplineSurface.hxx>
 #include <Geom_Curve.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <Geom_Line.hxx>
 #include <Geom_RectangularTrimmedSurface.hxx>
 #include <Geom_Surface.hxx>
 #include <Geom_TrimmedCurve.hxx>
@@ -67,6 +70,7 @@
 #include <gp_Pnt.hxx>
 #include <gp_Pnt2d.hxx>
 #include <gp_Vec2d.hxx>
+#include <IntAna_IntConicQuad.hxx>
 #include <IntCurveSurface_HInter.hxx>
 #include <IntCurveSurface_IntersectionPoint.hxx>
 #include <IntRes2d_IntersectionPoint.hxx>
@@ -597,6 +601,645 @@ bool ChFi3d_SelectStripe(NCollection_List<occ::handle<ChFiDS_Stripe>>::Iterator&
 }
 
 //=======================================================================
+// function : PerformOverhangEndCorner
+// purpose  : Handles a spine extremity corner where the governing cliff/
+//            notch cylinder overhangs a narrower end wall face (F_wall).
+//=======================================================================
+
+bool ChFi3d_Builder::PerformOverhangEndCorner(const int                         theIndex,
+                                              const occ::handle<ChFiDS_Stripe>& theStripe,
+                                              occ::handle<ChFiDS_SurfData>&     theFd,
+                                              const bool                        theIsFirst,
+                                              ChFi3d_CliffPlan&                 thePlan,
+                                              const bool                        thePrepareOnSame)
+{
+  if (thePlan.Spans.IsEmpty())
+  {
+    return false;
+  }
+  const int aEndSpanIdx = theIsFirst ? 1 : thePlan.Spans.Length();
+  if (thePlan.Spans.Value(aEndSpanIdx).Kind != ChFi3d_SpanNotchOverhang)
+  {
+    return false;
+  }
+  if (thePrepareOnSame)
+  {
+    return true;
+  }
+
+  TopOpeBRepDS_DataStructure&    DStr  = myDS->ChangeDS();
+  const TopoDS_Vertex&           Vtx   = myVDataMap.FindKey(theIndex);
+  const occ::handle<ChFiDS_Spine> spine = theStripe->Spine();
+  ChFi3d_CliffSpan&              aEndSpan = thePlan.Spans.ChangeValue(aEndSpanIdx);
+
+  const int aCliffSide = thePlan.CliffSide;
+  const int aOppSide   = 3 - aCliffSide;
+
+  ChFiDS_CommonPoint& CPOpp   = theFd->ChangeVertex(theIsFirst, aOppSide);
+  ChFiDS_CommonPoint& CPCliff = theFd->ChangeVertex(theIsFirst, aCliffSide);
+  if (!CPOpp.IsOnArc())
+  {
+    return false;
+  }
+
+  const TopoDS_Edge Arcpiv = CPOpp.Arc();
+  TopoDS_Face       Fad    = TopoDS::Face(DStr.Shape(theFd->Index(aOppSide)));
+  TopoDS_Face       Fop    = TopoDS::Face(DStr.Shape(theFd->Index(aCliffSide)));
+  TopoDS_Face       Fv;
+  for (NCollection_List<TopoDS_Shape>::Iterator It(myEFMap(Arcpiv)); It.More(); It.Next())
+  {
+    if (!Fad.IsSame(It.Value()))
+    {
+      Fv = TopoDS::Face(It.Value());
+      break;
+    }
+  }
+  if (Fv.IsNull())
+  {
+    return false;
+  }
+
+  Fv.Orientation(TopAbs_FORWARD);
+  Fad.Orientation(TopAbs_FORWARD);
+  Fop.Orientation(TopAbs_FORWARD);
+
+  BRepAdaptor_Surface aFvSurfAd(Fv, false);
+  if (aFvSurfAd.GetType() != GeomAbs_Plane)
+  {
+    return false;
+  }
+  const gp_Pln aPlFv = aFvSurfAd.Plane();
+
+  occ::handle<Geom_CylindricalSurface> aCylSurf =
+    occ::down_cast<Geom_CylindricalSurface>(DStr.Surface(theFd->Surf()).Surface());
+  if (aCylSurf.IsNull())
+  {
+    return false;
+  }
+  const gp_Dir aAxisCyl = aCylSurf->Axis().Direction();
+
+  // Intersect elevated wall seam line C_wall with end face plane Fv.
+  const gp_Lin        aWallLin(aEndSpan.WallLineOrigin, aAxisCyl);
+  IntAna_IntConicQuad aIntWallFv(aWallLin, aPlFv, Precision::Angular(), Precision::Confusion());
+  if (!aIntWallFv.IsDone() || aIntWallFv.IsParallel() || aIntWallFv.NbPoints() < 1)
+  {
+    return false;
+  }
+  const gp_Pnt aPEnd = aIntWallFv.Point(1);
+  const double aVEnd = aIntWallFv.ParamOnConic(1);
+
+  occ::handle<BRepAdaptor_Surface> HBs = new BRepAdaptor_Surface(Fv, false);
+  occ::handle<BRepAdaptor_Surface> HBop = new BRepAdaptor_Surface(Fop);
+  occ::handle<GeomAdaptor_Surface> HGs =
+    new GeomAdaptor_Surface(DStr.Surface(theFd->Surf()).Surface());
+
+  // Update CPOpp on Arcpiv / Fv
+  {
+    occ::handle<BRepAdaptor_Curve2d> pced = new BRepAdaptor_Curve2d();
+    pced->Initialize(CPOpp.Arc(), Fv);
+    ChFiDS_FaceInterference& aFiOpp = theFd->ChangeInterference(aOppSide);
+    if ((aFiOpp.LastParameter() - aFiOpp.FirstParameter()) > 10.0 * tolesp)
+    {
+      Update(HBs, pced, HGs, aFiOpp, CPOpp, theIsFirst);
+    }
+  }
+
+  // Compute shortened end-cap arc Cc = S_fillet intersect Fv from Side 1 to Side 2.
+  HGs = ChFi3d_BoundSurf(DStr, theFd, 1, 2);
+  double                    aUbid = 0.0, aVbid = 0.0;
+  occ::handle<Geom2d_Curve> aHcOpp = BRep_Tool::CurveOnSurface(CPOpp.Arc(), Fv, aUbid, aVbid);
+  if (aHcOpp.IsNull())
+  {
+    return false;
+  }
+  const gp_Pnt2d aPfacOpp = aHcOpp->Value(CPOpp.ParameterOnArc());
+  double         aUfv = 0.0, aVfv = 0.0;
+  ElSLib::PlaneParameters(aPlFv.Position(), aPEnd, aUfv, aVfv);
+  const gp_Pnt2d aPfacCliff(aUfv, aVfv);
+
+  const ChFiDS_FaceInterference& aFiOpp = theFd->Interference(aOppSide);
+  const gp_Pnt2d aPfilOpp =
+    aFiOpp.PCurveOnSurf()->Value(aFiOpp.Parameter(theIsFirst));
+  const gp_Pnt2d aPfilCliff(aEndSpan.UWall, aVEnd);
+
+  const gp_Pnt2d aPfil1 = (aCliffSide == 1) ? aPfilCliff : aPfilOpp;
+  const gp_Pnt2d aPfac1 = (aCliffSide == 1) ? aPfacCliff : aPfacOpp;
+  const gp_Pnt2d aPfil2 = (aCliffSide == 1) ? aPfilOpp : aPfilCliff;
+  const gp_Pnt2d aPfac2 = (aCliffSide == 1) ? aPfacOpp : aPfacCliff;
+
+  NCollection_Array1<double> Pardeb(1, 4), Parfin(1, 4);
+  Pardeb(1) = aPfil1.X();
+  Pardeb(2) = aPfil1.Y();
+  Pardeb(3) = aPfac1.X();
+  Pardeb(4) = aPfac1.Y();
+  Parfin(1) = aPfil2.X();
+  Parfin(2) = aPfil2.Y();
+  Parfin(3) = aPfac2.X();
+  Parfin(4) = aPfac2.Y();
+
+  double uu1 = 0.0, uu2 = 0.0, vv1 = 0.0, vv2 = 0.0;
+  ChFi3d_Boite(aPfac1, aPfac2, uu1, uu2, vv1, vv2);
+  ChFi3d_BoundFac(*HBs, uu1, uu2, vv1, vv2);
+
+  occ::handle<Geom_Curve>   Cc;
+  occ::handle<Geom2d_Curve> Ps, Pc;
+  double                    tolreached = tolapp3d;
+  if (!ChFi3d_ComputeCurves(HGs, HBs, Pardeb, Parfin, Cc, Ps, Pc, tolapp3d, tol2d, tolreached))
+  {
+    throw Standard_Failure("PerformOverhangEndCorner : failed computing end arc");
+  }
+  const double aUdeb = Cc->FirstParameter();
+  const double aUfin = Cc->LastParameter();
+
+  // Register P_end and CPOpp in DStr and on theStripe.
+  const double aTolEnd = std::max(tolapp3d, tolreached);
+  const int    aIPend  = DStr.AddPoint(TopOpeBRepDS_Point(aPEnd, aTolEnd));
+  CPCliff.Reset();
+  CPCliff.SetPoint(aPEnd);
+  CPCliff.SetTolerance(aTolEnd);
+  theStripe->SetIndexPoint(aIPend, theIsFirst, aCliffSide);
+  theStripe->SetIndexPoint(ChFi3d_IndexPointInDS(CPOpp, DStr), theIsFirst, aOppSide);
+
+  aEndSpan.EndHandledByCorner = true;
+  aEndSpan.EndVParam          = aVEnd;
+  aEndSpan.EndDSPointIdx      = aIPend;
+
+  // Register Cc on Fv and store on theStripe for ChFi3d_FilDS -> Isurf.
+  const int          aIShapeFv = DStr.AddShape(Fv);
+  TopAbs_Orientation aEtCc     = TopAbs_FORWARD;
+  for (TopExp_Explorer aEx(Fv, TopAbs_EDGE); aEx.More(); aEx.Next())
+  {
+    if (aEx.Current().IsSame(Arcpiv))
+    {
+      if (aOppSide == 1)
+      {
+        aEtCc = TopAbs::Reverse(TopAbs::Compose(aEx.Current().Orientation(), CPOpp.TransitionOnArc()));
+      }
+      else
+      {
+        aEtCc = TopAbs::Compose(aEx.Current().Orientation(), CPOpp.TransitionOnArc());
+      }
+      break;
+    }
+  }
+  const int aICurve = DStr.AddCurve(TopOpeBRepDS_Curve(Cc, tolreached));
+  DStr.ChangeShapeInterferences(aIShapeFv).Append(
+    ChFi3d_FilCurveInDS(aICurve, aIShapeFv, Pc, aEtCc));
+  theStripe->ChangePCurve(theIsFirst) = Ps;
+  theStripe->SetCurve(aICurve, theIsFirst);
+  theStripe->SetParameters(theIsFirst, aUdeb, aUfin);
+
+  // Locate corner vertex aVWallEnd on aEndSpan.WallEdge lying on Fv.
+  TopoDS_Vertex aVa, aVb, aVWallEnd;
+  TopExp::Vertices(aEndSpan.WallEdge, aVa, aVb);
+  const double aDa = aPlFv.Distance(BRep_Tool::Pnt(aVa));
+  const double aDb = aPlFv.Distance(BRep_Tool::Pnt(aVb));
+  aVWallEnd        = (aDa <= aDb) ? aVa : aVb;
+  const gp_Pnt aPWallEnd = BRep_Tool::Pnt(aVWallEnd);
+
+  TopoDS_Face aFWallFwd = aEndSpan.WallFace;
+  aFWallFwd.Orientation(TopAbs_FORWARD);
+  const gp_Pln aPlWall = BRepAdaptor_Surface(aFWallFwd, false).Plane();
+
+  // Helpers for analytic line on plane & edge killing in DStr.
+  auto makeLine2dOnPlane = [](const gp_Pnt& theP0, const gp_Dir& theDir, const gp_Pln& thePln) {
+    double aU0 = 0.0, aV0 = 0.0;
+    ElSLib::PlaneParameters(thePln.Position(), theP0, aU0, aV0);
+    const gp_Dir2d aD2d(theDir.Dot(thePln.Position().XDirection()),
+                        theDir.Dot(thePln.Position().YDirection()));
+    return occ::handle<Geom2d_Curve>(new Geom2d_Line(gp_Pnt2d(aU0, aV0), aD2d));
+  };
+
+  auto killEdgeInDS = [&](const TopoDS_Edge& theEFwd) {
+    const int aIE = DStr.AddShape(theEFwd);
+    NCollection_List<occ::handle<TopOpeBRepDS_Interference>>& aLI =
+      DStr.ChangeShapeInterferences(aIE);
+    for (TopExp_Explorer aExV(theEFwd, TopAbs_VERTEX); aExV.More(); aExV.Next())
+    {
+      const TopoDS_Vertex& aVv   = TopoDS::Vertex(aExV.Current());
+      const int            aIVv  = DStr.AddShape(aVv);
+      const double         aParV = BRep_Tool::Parameter(aVv, theEFwd);
+      bool                 aHas  = false;
+      for (NCollection_List<occ::handle<TopOpeBRepDS_Interference>>::Iterator aIt(aLI); aIt.More();
+           aIt.Next())
+      {
+        if (aIt.Value()->GeometryType() == TopOpeBRepDS_VERTEX && aIt.Value()->Geometry() == aIVv)
+        {
+          aHas = true;
+          break;
+        }
+      }
+      if (!aHas)
+      {
+        aLI.Append(ChFi3d_FilVertexInDS(TopAbs::Reverse(aVv.Orientation()), aIE, aIVv, aParV));
+      }
+    }
+  };
+
+  auto killSpineAtVtx = [&](const TopoDS_Edge& theSpineEdge) {
+    const int          aISp = DStr.AddShape(theSpineEdge);
+    const int          aIV  = DStr.AddShape(Vtx);
+    TopAbs_Orientation aOV  = TopAbs_FORWARD;
+    for (TopExp_Explorer aExV(theSpineEdge.Oriented(TopAbs_FORWARD), TopAbs_VERTEX); aExV.More();
+         aExV.Next())
+    {
+      if (Vtx.IsSame(aExV.Current()))
+      {
+        aOV = aExV.Current().Orientation();
+        break;
+      }
+    }
+    NCollection_List<occ::handle<TopOpeBRepDS_Interference>>& aLI =
+      DStr.ChangeShapeInterferences(aISp);
+    bool aHas = false;
+    for (NCollection_List<occ::handle<TopOpeBRepDS_Interference>>::Iterator aIt(aLI); aIt.More();
+         aIt.Next())
+    {
+      if (aIt.Value()->GeometryType() == TopOpeBRepDS_VERTEX && aIt.Value()->Geometry() == aIV)
+      {
+        aHas = true;
+        break;
+      }
+    }
+    if (!aHas)
+    {
+      aLI.Append(ChFi3d_FilVertexInDS(TopAbs::Reverse(aOV),
+                                      aISp,
+                                      aIV,
+                                      BRep_Tool::Parameter(Vtx, theSpineEdge)));
+    }
+  };
+
+  auto findOriInFaceFwd = [](const TopoDS_Edge& theE, const TopoDS_Face& theFFwd) {
+    for (TopExp_Explorer aEx(theFFwd, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      if (theE.IsSame(aEx.Current()))
+      {
+        return aEx.Current().Orientation();
+      }
+    }
+    return TopAbs_FORWARD;
+  };
+
+  const TopoDS_Edge  Arcspine = theIsFirst ? spine->Edges(1) : spine->Edges(spine->NbEdges());
+  const ChFiDS_State aStat    = theIsFirst ? spine->FirstStatus() : spine->LastStatus();
+  const bool         aOnSame  = (aStat == ChFiDS_OnSame);
+
+  // Always kill Arcspine at Vtx (handles both OnSame and OnDiff full-floor deletion cleanly).
+  killSpineAtVtx(Arcspine);
+
+  if (aOnSame)
+  {
+    // Find Arcprol (edge of Fv & Fop incident to Vtx, != Arcpiv).
+    TopoDS_Edge        Arcprol;
+    TopAbs_Orientation OArcprolv = TopAbs_FORWARD, OArcprolop = TopAbs_FORWARD;
+    for (NCollection_List<TopoDS_Shape>::Iterator It(myVEMap(Vtx)); It.More() && Arcprol.IsNull();
+         It.Next())
+    {
+      if (!Arcpiv.IsSame(It.Value()))
+      {
+        for (TopExp_Explorer aEx(Fv, TopAbs_EDGE); aEx.More(); aEx.Next())
+        {
+          if (It.Value().IsSame(aEx.Current()))
+          {
+            Arcprol   = TopoDS::Edge(It.Value());
+            OArcprolv = aEx.Current().Orientation();
+            break;
+          }
+        }
+      }
+    }
+    if (Arcprol.IsNull())
+    {
+      return false;
+    }
+    OArcprolop = findOriInFaceFwd(Arcprol, Fop);
+
+    TopAbs_Orientation OVtx = TopAbs_FORWARD;
+    for (TopExp_Explorer aEx(Arcprol.Oriented(TopAbs_FORWARD), TopAbs_VERTEX); aEx.More();
+         aEx.Next())
+    {
+      if (Vtx.IsSame(aEx.Current()))
+      {
+        OVtx = aEx.Current().Orientation();
+        break;
+      }
+    }
+
+    // Build analytic zob3d from Vtx to aPWallEnd.
+    const gp_Pnt aPVtx   = BRep_Tool::Pnt(Vtx);
+    const double aLZob   = aPVtx.Distance(aPWallEnd);
+    const gp_Dir aDirZob = gp_Dir(gp_Vec(aPVtx, aPWallEnd));
+    occ::handle<Geom_Curve> aZobLine = new Geom_Line(aPVtx, aDirZob);
+    const gp_Pln aPlOp               = BRepAdaptor_Surface(Fop, false).Plane();
+    occ::handle<Geom2d_Curve> aZob2dV  = makeLine2dOnPlane(aPVtx, aDirZob, aPlFv);
+    occ::handle<Geom2d_Curve> aZob2dOp = makeLine2dOnPlane(aPVtx, aDirZob, aPlOp);
+
+    const TopAbs_Orientation aEtV  = TopAbs::Reverse(TopAbs::Compose(OVtx, OArcprolv));
+    const TopAbs_Orientation aEtOp = TopAbs::Reverse(TopAbs::Compose(OVtx, OArcprolop));
+    const int                aIop  = DStr.AddShape(Fop);
+    const int                aIVtx = DStr.AddShape(Vtx);
+    const int                aIVWE = DStr.AddShape(aVWallEnd);
+
+    // Check if zob3d overlaps an outer boundary edge of Fop ending at aVWallEnd (e.g. (20,0,0)->(25,0,0)).
+    bool               aHasOuterOv = false;
+    TopoDS_Edge        aOutEdgeFwd;
+    TopoDS_Vertex      aVsplit;
+    double             aUsplit = 0.0;
+    TopoDS_Face        aFadjFwd;
+    TopAbs_Orientation aOriEoutInAdj = TopAbs_FORWARD;
+
+    for (TopExp_Explorer aExOp(Fop, TopAbs_EDGE); aExOp.More() && !aHasOuterOv; aExOp.Next())
+    {
+      const TopoDS_Edge aCandFwd = TopoDS::Edge(aExOp.Current().Oriented(TopAbs_FORWARD));
+      if (aCandFwd.IsSame(Arcprol) || aCandFwd.IsSame(aEndSpan.WallEdge)
+          || BRep_Tool::Degenerated(aCandFwd))
+      {
+        continue;
+      }
+      TopoDS_Vertex aVc1, aVc2;
+      TopExp::Vertices(aCandFwd, aVc1, aVc2);
+      if (!aVWallEnd.IsSame(aVc1) && !aVWallEnd.IsSame(aVc2))
+      {
+        continue;
+      }
+      TopoDS_Vertex aVother = aVWallEnd.IsSame(aVc1) ? aVc2 : aVc1;
+      const gp_Pnt  aPother = BRep_Tool::Pnt(aVother);
+      const double  aUother = gp_Vec(aPVtx, aPother).Dot(gp_Vec(aDirZob));
+      if (aUother <= 10.0 * tolapp3d || aUother >= aLZob - 10.0 * tolapp3d)
+      {
+        continue;
+      }
+      const gp_Pnt aProj = aPVtx.Translated(aUother * gp_Vec(aDirZob));
+      const double aTolV = std::max(10.0 * tolapp3d, BRep_Tool::Tolerance(aVother));
+      if (aPother.Distance(aProj) > aTolV)
+      {
+        continue;
+      }
+      TopoDS_Face aFadj;
+      for (NCollection_List<TopoDS_Shape>::Iterator aItA(myEFMap(aCandFwd)); aItA.More();
+           aItA.Next())
+      {
+        const TopoDS_Face& aCf = TopoDS::Face(aItA.Value());
+        if (!aCf.IsSame(Fop) && !aCf.IsSame(Fv) && !aCf.IsSame(Fad))
+        {
+          aFadj = aCf;
+          break;
+        }
+      }
+      if (aFadj.IsNull())
+      {
+        continue;
+      }
+      aFadjFwd = aFadj;
+      aFadjFwd.Orientation(TopAbs_FORWARD);
+      aOutEdgeFwd   = aCandFwd;
+      aVsplit       = aVother;
+      aUsplit       = aUother;
+      aOriEoutInAdj = findOriInFaceFwd(aCandFwd, aFadjFwd);
+      aHasOuterOv   = true;
+    }
+
+    if (aHasOuterOv)
+    {
+      occ::handle<Geom_TrimmedCurve> aCurvIn = new Geom_TrimmedCurve(aZobLine, 0.0, aUsplit);
+      occ::handle<Geom_TrimmedCurve> aCurvOv = new Geom_TrimmedCurve(aZobLine, aUsplit, aLZob);
+      const int aIcurvIn = DStr.AddCurve(TopOpeBRepDS_Curve(aCurvIn, tolapp3d));
+      const int aIcurvOv = DStr.AddCurve(TopOpeBRepDS_Curve(aCurvOv, tolapp3d));
+
+      DStr.ChangeShapeInterferences(aIShapeFv).Append(
+        ChFi3d_FilCurveInDS(aIcurvIn, aIShapeFv, new Geom2d_TrimmedCurve(aZob2dV, 0.0, aUsplit), aEtV));
+      DStr.ChangeShapeInterferences(aIShapeFv).Append(
+        ChFi3d_FilCurveInDS(aIcurvOv, aIShapeFv, new Geom2d_TrimmedCurve(aZob2dV, aUsplit, aLZob), aEtV));
+      DStr.ChangeShapeInterferences(aIop).Append(
+        ChFi3d_FilCurveInDS(aIcurvIn, aIop, new Geom2d_TrimmedCurve(aZob2dOp, 0.0, aUsplit), aEtOp));
+
+      const gp_Pln              aPlAdj   = BRepAdaptor_Surface(aFadjFwd, false).Plane();
+      occ::handle<Geom2d_Curve> aC2dAdj  = new Geom2d_TrimmedCurve(makeLine2dOnPlane(aPVtx, aDirZob, aPlAdj), aUsplit, aLZob);
+      BRepAdaptor_Curve         aBaEout(aOutEdgeFwd);
+      const gp_Vec              aDeout   = aBaEout.DN(0.5 * (aBaEout.FirstParameter() + aBaEout.LastParameter()), 1);
+      const TopAbs_Orientation  aEtAdj   = (gp_Vec(aDirZob).Dot(aDeout) > 0.0) ? aOriEoutInAdj : TopAbs::Reverse(aOriEoutInAdj);
+      const int                 aIadj    = DStr.AddShape(aFadjFwd);
+      DStr.ChangeShapeInterferences(aIadj).Append(ChFi3d_FilCurveInDS(aIcurvOv, aIadj, aC2dAdj, aEtAdj));
+
+      const int aIVsplit = DStr.AddShape(aVsplit);
+      DStr.ChangeCurveInterferences(aIcurvIn).Append(ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIcurvIn, aIVtx, 0.0));
+      DStr.ChangeCurveInterferences(aIcurvIn).Append(ChFi3d_FilVertexInDS(TopAbs_REVERSED, aIcurvIn, aIVsplit, aUsplit));
+      DStr.ChangeCurveInterferences(aIcurvOv).Append(ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIcurvOv, aIVsplit, aUsplit));
+      DStr.ChangeCurveInterferences(aIcurvOv).Append(ChFi3d_FilVertexInDS(TopAbs_REVERSED, aIcurvOv, aIVWE, aLZob));
+
+      killEdgeInDS(aOutEdgeFwd);
+    }
+    else
+    {
+      occ::handle<Geom_TrimmedCurve> aCurvFull = new Geom_TrimmedCurve(aZobLine, 0.0, aLZob);
+      const int                      aIzob     = DStr.AddCurve(TopOpeBRepDS_Curve(aCurvFull, tolapp3d));
+      DStr.ChangeShapeInterferences(aIShapeFv).Append(
+        ChFi3d_FilCurveInDS(aIzob, aIShapeFv, new Geom2d_TrimmedCurve(aZob2dV, 0.0, aLZob), aEtV));
+      DStr.ChangeShapeInterferences(aIop).Append(
+        ChFi3d_FilCurveInDS(aIzob, aIop, new Geom2d_TrimmedCurve(aZob2dOp, 0.0, aLZob), aEtOp));
+      DStr.ChangeCurveInterferences(aIzob).Append(ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIzob, aIVtx, 0.0));
+      DStr.ChangeCurveInterferences(aIzob).Append(ChFi3d_FilVertexInDS(TopAbs_REVERSED, aIzob, aIVWE, aLZob));
+    }
+
+    // Emit upward vertical seam E_cap_wall: aVWallEnd -> aPEnd on Fv (aEtV) and F_wall.
+    const double aLCap   = aPWallEnd.Distance(aPEnd);
+    const gp_Dir aDirUp  = gp_Dir(gp_Vec(aPWallEnd, aPEnd));
+    occ::handle<Geom_Curve>        aCapLin  = new Geom_Line(aPWallEnd, aDirUp);
+    occ::handle<Geom_TrimmedCurve> aCapTrim = new Geom_TrimmedCurve(aCapLin, 0.0, aLCap);
+    const int                      aICap    = DStr.AddCurve(TopOpeBRepDS_Curve(aCapTrim, aTolEnd));
+
+    occ::handle<Geom2d_Curve> aCap2dV =
+      new Geom2d_TrimmedCurve(makeLine2dOnPlane(aPWallEnd, aDirUp, aPlFv), 0.0, aLCap);
+    occ::handle<Geom2d_Curve> aCap2dWall =
+      new Geom2d_TrimmedCurve(makeLine2dOnPlane(aPWallEnd, aDirUp, aPlWall), 0.0, aLCap);
+
+    // Inherit orientation on F_wall from its existing vertical edge incident to aVWallEnd.
+    TopAbs_Orientation aEtCapWall = TopAbs_FORWARD;
+    for (TopExp_Explorer aExW(aFWallFwd, TopAbs_EDGE); aExW.More(); aExW.Next())
+    {
+      const TopoDS_Edge& aEw = TopoDS::Edge(aExW.Current());
+      if (aEw.IsSame(aEndSpan.WallEdge) || BRep_Tool::Degenerated(aEw))
+      {
+        continue;
+      }
+      TopoDS_Vertex aVw1, aVw2;
+      TopExp::Vertices(aEw, aVw1, aVw2);
+      if (aVWallEnd.IsSame(aVw1) || aVWallEnd.IsSame(aVw2))
+      {
+        const TopoDS_Edge aEwFwd = TopoDS::Edge(aEw.Oriented(TopAbs_FORWARD));
+        BRepAdaptor_Curve aBcW(aEwFwd);
+        const gp_Vec      aDw = aBcW.DN(0.5 * (aBcW.FirstParameter() + aBcW.LastParameter()), 1);
+        aEtCapWall =
+          (gp_Vec(aDirUp).Dot(aDw) > 0.0) ? aEw.Orientation() : TopAbs::Reverse(aEw.Orientation());
+        break;
+      }
+    }
+
+    const int aIWall = DStr.AddShape(aFWallFwd);
+    DStr.ChangeShapeInterferences(aIShapeFv).Append(
+      ChFi3d_FilCurveInDS(aICap, aIShapeFv, aCap2dV, aEtV));
+    DStr.ChangeShapeInterferences(aIWall).Append(
+      ChFi3d_FilCurveInDS(aICap, aIWall, aCap2dWall, aEtCapWall));
+    DStr.ChangeCurveInterferences(aICap).Append(
+      ChFi3d_FilVertexInDS(TopAbs_FORWARD, aICap, aIVWE, 0.0));
+    DStr.ChangeCurveInterferences(aICap).Append(
+      ChFi3d_FilPointInDS(TopAbs_REVERSED, aICap, aIPend, aLCap, false));
+  }
+  else
+  {
+    // OnDiff flush end wall: kill floor end edge E_floor_end, then extend vertical edge (VARIANT2 if eligible).
+    TopoDS_Edge aEFloorEnd;
+    for (TopExp_Explorer aExF(Fop, TopAbs_EDGE); aExF.More(); aExF.Next())
+    {
+      const TopoDS_Edge& aEf = TopoDS::Edge(aExF.Current());
+      if (aEf.IsSame(Arcspine) || aEf.IsSame(aEndSpan.WallEdge) || BRep_Tool::Degenerated(aEf))
+      {
+        continue;
+      }
+      TopoDS_Vertex aVe1, aVe2;
+      TopExp::Vertices(aEf, aVe1, aVe2);
+      if ((Vtx.IsSame(aVe1) && aVWallEnd.IsSame(aVe2))
+          || (Vtx.IsSame(aVe2) && aVWallEnd.IsSame(aVe1)))
+      {
+        aEFloorEnd = TopoDS::Edge(aEf.Oriented(TopAbs_FORWARD));
+        break;
+      }
+    }
+    if (!aEFloorEnd.IsNull())
+    {
+      killEdgeInDS(aEFloorEnd);
+    }
+
+    // Find original vertical edge shared by Fv and aFWallFwd incident to aVWallEnd.
+    TopoDS_Edge   aEVertOrigFwd;
+    TopoDS_Vertex aVBot;
+    for (TopExp_Explorer aExW(aFWallFwd, TopAbs_EDGE); aExW.More(); aExW.Next())
+    {
+      const TopoDS_Edge& aEw = TopoDS::Edge(aExW.Current());
+      if (aEw.IsSame(aEndSpan.WallEdge) || BRep_Tool::Degenerated(aEw))
+      {
+        continue;
+      }
+      TopoDS_Vertex aVw1, aVw2;
+      TopExp::Vertices(aEw, aVw1, aVw2);
+      if (!aVWallEnd.IsSame(aVw1) && !aVWallEnd.IsSame(aVw2))
+      {
+        continue;
+      }
+      // Verify it belongs to Fv too
+      bool aInFv = false;
+      for (TopExp_Explorer aExV(Fv, TopAbs_EDGE); aExV.More(); aExV.Next())
+      {
+        if (aEw.IsSame(aExV.Current()))
+        {
+          aInFv = true;
+          break;
+        }
+      }
+      if (aInFv)
+      {
+        aEVertOrigFwd = TopoDS::Edge(aEw.Oriented(TopAbs_FORWARD));
+        aVBot         = aVWallEnd.IsSame(aVw1) ? aVw2 : aVw1;
+        break;
+      }
+    }
+    if (aEVertOrigFwd.IsNull() || aVBot.IsNull())
+    {
+      return false;
+    }
+
+    const gp_Dir             aDirUp         = gp_Dir(gp_Vec(aPWallEnd, aPEnd));
+    const TopAbs_Orientation aOriVertInFv   = findOriInFaceFwd(aEVertOrigFwd, Fv);
+    const TopAbs_Orientation aOriVertInWall = findOriInFaceFwd(aEVertOrigFwd, aFWallFwd);
+    BRepAdaptor_Curve        aBcVert(aEVertOrigFwd);
+    const gp_Vec             aDeVert =
+      aBcVert.DN(0.5 * (aBcVert.FirstParameter() + aBcVert.LastParameter()), 1);
+
+    // Check VARIANT2 eligibility (3 conditions).
+    bool aUseVariant2 = false;
+    if (aBcVert.GetType() == GeomAbs_Line && aDeVert.SquareMagnitude() > Precision::SquareConfusion()
+        && std::abs(gp_Dir(aDeVert).Dot(aDirUp)) > 1.0 - 1.e-5)
+    {
+      int  aNbAdj = 0;
+      bool aHasFv = false, aHasWall = false;
+      for (NCollection_List<TopoDS_Shape>::Iterator aItF(myEFMap(aEVertOrigFwd)); aItF.More();
+           aItF.Next())
+      {
+        ++aNbAdj;
+        if (aItF.Value().IsSame(Fv))
+        {
+          aHasFv = true;
+        }
+        if (aItF.Value().IsSame(aFWallFwd))
+        {
+          aHasWall = true;
+        }
+      }
+      bool aNoExtraEdges = true;
+      for (NCollection_List<TopoDS_Shape>::Iterator aItE(myVEMap(aVWallEnd)); aItE.More();
+           aItE.Next())
+      {
+        const TopoDS_Shape& aEs = aItE.Value();
+        if (!aEs.IsSame(aEVertOrigFwd) && !aEs.IsSame(aEndSpan.WallEdge)
+            && (aEFloorEnd.IsNull() || !aEs.IsSame(aEFloorEnd)))
+        {
+          aNoExtraEdges = false;
+          break;
+        }
+      }
+      aUseVariant2 = (aNbAdj == 2 && aHasFv && aHasWall && aNoExtraEdges);
+    }
+
+    const TopoDS_Vertex aVStart = aUseVariant2 ? aVBot : aVWallEnd;
+    const gp_Pnt        aPStart = BRep_Tool::Pnt(aVStart);
+    const double        aLVert  = aPStart.Distance(aPEnd);
+    const gp_Dir        aDirV   = gp_Dir(gp_Vec(aPStart, aPEnd));
+    if (aUseVariant2)
+    {
+      killEdgeInDS(aEVertOrigFwd);
+    }
+
+    occ::handle<Geom_Curve>        aVertLin  = new Geom_Line(aPStart, aDirV);
+    occ::handle<Geom_TrimmedCurve> aVertTrim = new Geom_TrimmedCurve(aVertLin, 0.0, aLVert);
+    const int                      aIVert    = DStr.AddCurve(TopOpeBRepDS_Curve(aVertTrim, aTolEnd));
+
+    occ::handle<Geom2d_Curve> aVert2dV =
+      new Geom2d_TrimmedCurve(makeLine2dOnPlane(aPStart, aDirV, aPlFv), 0.0, aLVert);
+    occ::handle<Geom2d_Curve> aVert2dWall =
+      new Geom2d_TrimmedCurve(makeLine2dOnPlane(aPStart, aDirV, aPlWall), 0.0, aLVert);
+
+    const bool               aSameDir    = (gp_Vec(aDirV).Dot(aDeVert) > 0.0);
+    const TopAbs_Orientation aEtVertFv   = aSameDir ? aOriVertInFv : TopAbs::Reverse(aOriVertInFv);
+    const TopAbs_Orientation aEtVertWall = aSameDir ? aOriVertInWall : TopAbs::Reverse(aOriVertInWall);
+
+    const int aIWall = DStr.AddShape(aFWallFwd);
+    DStr.ChangeShapeInterferences(aIShapeFv).Append(
+      ChFi3d_FilCurveInDS(aIVert, aIShapeFv, aVert2dV, aEtVertFv));
+    DStr.ChangeShapeInterferences(aIWall).Append(
+      ChFi3d_FilCurveInDS(aIVert, aIWall, aVert2dWall, aEtVertWall));
+    DStr.ChangeCurveInterferences(aIVert).Append(
+      ChFi3d_FilVertexInDS(TopAbs_FORWARD, aIVert, DStr.AddShape(aVStart), 0.0));
+    DStr.ChangeCurveInterferences(aIVert).Append(
+      ChFi3d_FilPointInDS(TopAbs_REVERSED, aIVert, aIPend, aLVert, false));
+  }
+
+  // Tighten CPOpp tolerance only (never inject bogus (d_contact, 0, 0) into P_end box).
+  if (!CPOpp.IsVertex())
+  {
+    Bnd_Box aBoxOpp;
+    aBoxOpp.Add(CPOpp.Point());
+    if (CPOpp.IsOnArc())
+    {
+      ChFi3d_EnlargeBox(CPOpp.Arc(), myEFMap(CPOpp.Arc()), CPOpp.ParameterOnArc(), aBoxOpp);
+    }
+    ChFi3d_SetPointTolerance(DStr, aBoxOpp, theStripe->IndexPoint(theIsFirst, aOppSide));
+  }
+
+  return true;
+}
+
+//=======================================================================
 // function : PerformOneCorner
 // purpose  : Calculate a corner with three edges and a fillet.
 //           3 separate case: (22/07/94 only 1st is implemented)
@@ -662,6 +1305,15 @@ void ChFi3d_Builder::PerformOneCorner(const int Index, const bool thePrepareOnSa
   }
 
   occ::handle<ChFiDS_SurfData>& Fd  = SeqFil.ChangeValue(num);
+  if (cliffPlans().IsBound(Fd->Surf()))
+  {
+    ChFi3d_CliffPlan& aCliffPlan = cliffPlans().ChangeFind(Fd->Surf());
+    if (aCliffPlan.HasOverhang
+        && PerformOverhangEndCorner(Index, stripe, Fd, isfirst, aCliffPlan, thePrepareOnSame))
+    {
+      return;
+    }
+  }
   ChFiDS_CommonPoint&           CV1 = Fd->ChangeVertex(isfirst, 1);
   ChFiDS_CommonPoint&           CV2 = Fd->ChangeVertex(isfirst, 2);
   // To evaluate the new points.

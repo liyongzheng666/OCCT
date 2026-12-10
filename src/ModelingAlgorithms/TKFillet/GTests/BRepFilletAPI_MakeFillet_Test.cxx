@@ -27,6 +27,7 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
@@ -46,6 +47,7 @@
 #include <GC_MakeSegment.hxx>
 #include <GProp_GProps.hxx>
 #include <NCollection_Array1.hxx>
+#include <NCollection_IndexedMap.hxx>
 #include <NCollection_List.hxx>
 #include <NCollection_Sequence.hxx>
 #include <ShapeFix_Shape.hxx>
@@ -1026,3 +1028,1078 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffEdge_ExplicitMode)
     EXPECT_NEAR(aResProps.Mass(), aExpVol, 0.5);
   }
 }
+
+namespace
+{
+double expectedTrimmedArea90(const double theR, const double theDGov, const double theXClip)
+{
+  const double aD   = std::min(theR, theDGov);
+  const double aX   = std::min(aD, theXClip);
+  const double aZc  = (theR <= theDGov) ? theR : std::sqrt(2.0 * aD * theR - aD * aD);
+  auto         aInt = [&](const double u) {
+    return 0.5 * u * std::sqrt(std::max(0.0, theR * theR - u * u))
+           + 0.5 * theR * theR * std::asin(std::max(-1.0, std::min(1.0, u / theR)));
+  };
+  return aZc * aX - (aInt(theR) - aInt(theR - aX));
+}
+
+double expectedTrimmedAreaGeneral(const double theR,
+                                  const double theAngleDeg,
+                                  const double theDGov,
+                                  const double theXClip)
+{
+  const double aTh   = theAngleDeg * M_PI / 180.0;
+  const double aDFree = theR / std::tan(0.5 * aTh);
+  const double aD    = std::min(theDGov, aDFree);
+  const double aXEnd = std::min(aD, theXClip);
+
+  const double aH   = aD * std::sin(aTh);
+  const double aDs  = std::sqrt(std::max(0.0, 2.0 * theR * aH - aH * aH));
+  const double aSP2 = aD * std::cos(aTh) + aDs;
+  const double aP2x = aSP2 * std::cos(aTh);
+  const double aP2z = aSP2 * std::sin(aTh);
+  const double aCx  = aP2x + theR * std::sin(aTh);
+  const double aCz  = aP2z - theR * std::cos(aTh);
+
+  const double aZEnd =
+    (aXEnd >= aD - 1.e-9)
+      ? 0.0
+      : (aCz - std::sqrt(std::max(0.0, theR * theR - (aXEnd - aCx) * (aXEnd - aCx))));
+
+  const double aPolyArea = 0.5 * (aXEnd * aZEnd + aXEnd * aP2z - aZEnd * aP2x);
+  const double aVx1      = aXEnd - aCx;
+  const double aVz1      = aZEnd - aCz;
+  const double aVx2      = aP2x - aCx;
+  const double aVz2      = aP2z - aCz;
+  const double aCosPhi =
+    std::max(-1.0, std::min(1.0, (aVx1 * aVx2 + aVz1 * aVz2) / (theR * theR)));
+  const double aDPhi    = std::acos(aCosPhi);
+  const double aSegArea = 0.5 * theR * theR * (aDPhi - std::sin(aDPhi));
+  return aPolyArea - aSegArea;
+}
+
+TopoDS_Shape buildCustomSteppedBase(const double theWallH,
+                                    const double theL3,
+                                    const double theL2,
+                                    const double theL1,
+                                    const double theD3,
+                                    const double theD2,
+                                    const double theD1,
+                                    const bool   theWithBigBase,
+                                    TopoDS_Edge& theOutSpineEdge)
+{
+  const double aY0 = 0.0;
+  const double aY1 = theL3;
+  const double aY2 = theL3 + theL2;
+  const double aY3 = theL3 + theL2 + theL1;
+
+  BRepPrimAPI_MakeBox aLeftBlock(gp_Pnt(-20.0, aY0, 0.0), gp_Pnt(0.0, aY3, theWallH));
+
+  BRepBuilderAPI_MakePolygon aTabPoly;
+  aTabPoly.Add(gp_Pnt(theWithBigBase ? 10.0 : -20.0, aY0, 0.0));
+  aTabPoly.Add(gp_Pnt(theD3, aY0, 0.0));
+  aTabPoly.Add(gp_Pnt(theD3, aY1, 0.0));
+  aTabPoly.Add(gp_Pnt(theD2, aY1, 0.0));
+  aTabPoly.Add(gp_Pnt(theD2, aY2, 0.0));
+  aTabPoly.Add(gp_Pnt(theD1, aY2, 0.0));
+  aTabPoly.Add(gp_Pnt(theD1, aY3, 0.0));
+  aTabPoly.Add(gp_Pnt(theWithBigBase ? 10.0 : -20.0, aY3, 0.0));
+  aTabPoly.Close();
+
+  BRepBuilderAPI_MakeFace aTabFace(aTabPoly.Wire());
+  BRepPrimAPI_MakePrism   aTabPrism(aTabFace.Face(), gp_Vec(0.0, 0.0, -4.0));
+
+  TopoDS_Shape aFused;
+  if (theWithBigBase)
+  {
+    BRepPrimAPI_MakeBox aBigBase(gp_Pnt(-80.0, -50.0, -4.0), gp_Pnt(20.0, aY3 + 50.0, 0.0));
+    BRepAlgoAPI_Fuse    aFuse1(aBigBase.Shape(), aLeftBlock.Shape());
+    BRepAlgoAPI_Fuse    aFuse2(aFuse1.Shape(), aTabPrism.Shape());
+    aFused = aFuse2.Shape();
+  }
+  else
+  {
+    BRepAlgoAPI_Fuse aFuse1(aLeftBlock.Shape(), aTabPrism.Shape());
+    aFused = aFuse1.Shape();
+  }
+
+  ShapeUpgrade_UnifySameDomain aUnify(aFused, true, true, false);
+  aUnify.Build();
+  TopoDS_Shape aBase = aUnify.Shape();
+
+  for (TopExp_Explorer aExp(aBase, TopAbs_EDGE); aExp.More(); aExp.Next())
+  {
+    const TopoDS_Edge& aE = TopoDS::Edge(aExp.Current());
+    TopoDS_Vertex      aV1, aV2;
+    TopExp::Vertices(aE, aV1, aV2);
+    const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+    const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+    if (std::abs(aP1.X()) < 1e-6 && std::abs(aP2.X()) < 1e-6 && std::abs(aP1.Z()) < 1e-6
+        && std::abs(aP2.Z()) < 1e-6 && std::abs(std::min(aP1.Y(), aP2.Y()) - aY0) < 1e-6
+        && std::abs(std::max(aP1.Y(), aP2.Y()) - aY3) < 1e-6)
+    {
+      theOutSpineEdge = aE;
+      break;
+    }
+  }
+  return aBase;
+}
+
+TopoDS_Edge findEdgeAtXZ(const TopoDS_Shape& theShape, const double theX, const double theZ)
+{
+  for (TopExp_Explorer aExp(theShape, TopAbs_EDGE); aExp.More(); aExp.Next())
+  {
+    const TopoDS_Edge& aE = TopoDS::Edge(aExp.Current());
+    TopoDS_Vertex      aV1, aV2;
+    TopExp::Vertices(aE, aV1, aV2);
+    const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+    const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+    if (std::abs(aP1.X() - theX) < 1e-5 && std::abs(aP2.X() - theX) < 1e-5
+        && std::abs(aP1.Z() - theZ) < 1e-5 && std::abs(aP2.Z() - theZ) < 1e-5
+        && std::abs(aP1.Y() - aP2.Y()) > 1e-3)
+    {
+      return aE;
+    }
+  }
+  return TopoDS_Edge();
+}
+
+bool hasVertexNear(const TopoDS_Shape& theShape, const gp_Pnt& thePt, const double theTol = 1e-3)
+{
+  for (TopExp_Explorer aExp(theShape, TopAbs_VERTEX); aExp.More(); aExp.Next())
+  {
+    if (BRep_Tool::Pnt(TopoDS::Vertex(aExp.Current())).Distance(thePt) <= theTol)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_ThreeInOne_dGov30)
+{
+  TopoDS_Edge  aSpineEdge;
+  TopoDS_Shape aBase = buildSteppedBaseShape(65.0, aSpineEdge);
+  ASSERT_FALSE(aSpineEdge.IsNull());
+
+  const TopoDS_Edge aEdgeE1 = findEdgeAtXZ(aBase, 30.0, 0.0);
+  ASSERT_FALSE(aEdgeE1.IsNull());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliffExplicit);
+  aFillet.Add(60.0, aSpineEdge);
+  aFillet.AddCliffEdge(1, aEdgeE1);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  // Verify 1 continuous cylindrical face.
+  int aCylCount = 0;
+  for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+  {
+    if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+    {
+      ++aCylCount;
+    }
+  }
+  EXPECT_EQ(aCylCount, 1);
+
+  // Exact analytical volume: y in [0,10.5] clipped at x=25; y in [10.5,30] full d_gov=30.
+  const double aExpAdd =
+    10.5 * expectedTrimmedArea90(60.0, 30.0, 25.0) + 19.5 * expectedTrimmedArea90(60.0, 30.0, 30.0);
+  GProp_GProps aResProps;
+  BRepGProp::VolumeProperties(aRes, aResProps);
+  EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.1);
+
+  // VARIANT2 check: zero redundant degree-2 vertex at (25, 10.5, 0)!
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(25.0, 10.5, 0.0)));
+  // Elevated corner vertex (25, 10.5, z_cut) must exist (~3.2265 mm).
+  const double aZCut25 = std::sqrt(2.0 * 60.0 * 30.0 - 900.0) - std::sqrt(2.0 * 60.0 * 25.0 - 625.0);
+  EXPECT_TRUE(hasVertexNear(aRes, gp_Pnt(25.0, 10.5, aZCut25), 1e-2));
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_DoubleOverhang_dGov40)
+{
+  TopoDS_Edge  aSpineEdge;
+  TopoDS_Shape aBase = buildSteppedBaseShape(65.0, aSpineEdge);
+  ASSERT_FALSE(aSpineEdge.IsNull());
+
+  const TopoDS_Edge aEdgeE2 = findEdgeAtXZ(aBase, 40.0, 0.0);
+  ASSERT_FALSE(aEdgeE2.IsNull());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliffExplicit);
+  aFillet.Add(60.0, aSpineEdge);
+  aFillet.AddCliffEdge(1, aEdgeE2);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  const double aExpAdd = 10.5 * expectedTrimmedArea90(60.0, 40.0, 25.0)
+                         + 10.0 * expectedTrimmedArea90(60.0, 40.0, 40.0)
+                         + 9.5 * expectedTrimmedArea90(60.0, 40.0, 30.0);
+  GProp_GProps aResProps;
+  BRepGProp::VolumeProperties(aRes, aResProps);
+  EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.1);
+
+  // VARIANT2 check at BOTH risers (y=10.5 and y=20.5).
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(25.0, 10.5, 0.0)));
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(30.0, 20.5, 0.0)));
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_MultiFactorPolicy_IMG0190)
+{
+  struct Case
+  {
+    double L3, L2, L1;
+    double ExpectedDGov;
+  };
+  // Left (d=25 longest), Middle (d=40 longest), Right (d=30 longest), Equal (larger d=40 wins, matching SW 2026).
+  const Case aCases[] = {
+    {16.0, 7.0, 7.0, 25.0},
+    {6.0, 18.0, 6.0, 40.0},
+    {6.0, 6.0, 18.0, 30.0},
+    {10.0, 10.0, 10.0, 40.0},
+  };
+
+  for (const Case& aC : aCases)
+  {
+    TopoDS_Edge  aSpineEdge;
+    TopoDS_Shape aBase =
+      buildCustomSteppedBase(65.0, aC.L3, aC.L2, aC.L1, 25.0, 40.0, 30.0, true, aSpineEdge);
+    ASSERT_FALSE(aSpineEdge.IsNull());
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(60.0, aSpineEdge);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "Failed for ExpectedDGov=" << aC.ExpectedDGov;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+    EXPECT_TRUE(checkBopValid(aRes));
+
+    const double aExpAdd = aC.L3 * expectedTrimmedArea90(60.0, aC.ExpectedDGov, 25.0)
+                           + aC.L2 * expectedTrimmedArea90(60.0, aC.ExpectedDGov, 40.0)
+                           + aC.L1 * expectedTrimmedArea90(60.0, aC.ExpectedDGov, 30.0);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15)
+      << "Policy selection mismatch for ExpectedDGov=" << aC.ExpectedDGov;
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_OnDiff_FlushSteppedBlock)
+{
+  // Flush stepped block (NO Pad_BigBase -> OnDiff at both ends!).
+  // Test both d_gov=30 (partial floor survival) and d_gov=40 (100% full-floor consumption!).
+  for (const double aDGov : {30.0, 40.0})
+  {
+    TopoDS_Edge  aSpineEdge;
+    TopoDS_Shape aBase =
+      buildCustomSteppedBase(65.0, 10.5, 10.0, 9.5, 25.0, 40.0, 30.0, false, aSpineEdge);
+    ASSERT_FALSE(aSpineEdge.IsNull());
+
+    const TopoDS_Edge aGovEdge = findEdgeAtXZ(aBase, aDGov, 0.0);
+    ASSERT_FALSE(aGovEdge.IsNull());
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliffExplicit);
+    aFillet.Add(60.0, aSpineEdge);
+    aFillet.AddCliffEdge(1, aGovEdge);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "OnDiff flush block failed for d_gov=" << aDGov;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << "BRepCheck failed for d_gov=" << aDGov;
+    EXPECT_TRUE(checkBopValid(aRes)) << "BOPCheck failed for d_gov=" << aDGov;
+
+    const double aExpAdd = 10.5 * expectedTrimmedArea90(60.0, aDGov, 25.0)
+                           + 10.0 * expectedTrimmedArea90(60.0, aDGov, 40.0)
+                           + 9.5 * expectedTrimmedArea90(60.0, aDGov, 30.0);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15);
+
+    // VARIANT2 check at flush OnDiff front end AND riser!
+    EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(25.0, 0.0, 0.0)));
+    EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(25.0, 10.5, 0.0)));
+    if (aDGov > 35.0)
+    {
+      EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(30.0, 20.5, 0.0)));
+      EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(30.0, 30.0, 0.0)));
+    }
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_PureKeepSurface_R35)
+{
+  TopoDS_Edge  aSpineEdge;
+  TopoDS_Shape aBase = buildSteppedBaseShape(50.0, aSpineEdge);
+  ASSERT_FALSE(aSpineEdge.IsNull());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+  aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectKeepSurface);
+  aFillet.Add(35.0, aSpineEdge);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  // Unclamped free rolling ball R=35 (d_contact=35): d=25 & d=30 trimmed, d=40 G1-tangent!
+  const double aExpAdd = 10.5 * expectedTrimmedArea90(35.0, 35.0, 25.0)
+                         + 10.0 * expectedTrimmedArea90(35.0, 35.0, 35.0)
+                         + 9.5 * expectedTrimmedArea90(35.0, 35.0, 30.0);
+  GProp_GProps aResProps;
+  BRepGProp::VolumeProperties(aRes, aResProps);
+  EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15);
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_ConsecutiveNarrowSteps_R2Riser)
+{
+  // Monotone staircase: d = 25 (y in [0,10]) -> d = 30 (y in [10,20]) -> d = 40 (y in [20,30]).
+  // At R=60, d_gov=40: y=10 is an R2 riser (NotchOverhang <-> NotchOverhang, z=7.83 -> z=4.61).
+  TopoDS_Edge  aSpineEdge;
+  TopoDS_Shape aBase =
+    buildCustomSteppedBase(65.0, 10.0, 10.0, 10.0, 25.0, 30.0, 40.0, true, aSpineEdge);
+  ASSERT_FALSE(aSpineEdge.IsNull());
+
+  const TopoDS_Edge aEdge40 = findEdgeAtXZ(aBase, 40.0, 0.0);
+  ASSERT_FALSE(aEdge40.IsNull());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliffExplicit);
+  aFillet.Add(60.0, aSpineEdge);
+  aFillet.AddCliffEdge(1, aEdge40);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  const double aExpAdd = 10.0 * expectedTrimmedArea90(60.0, 40.0, 25.0)
+                         + 10.0 * expectedTrimmedArea90(60.0, 40.0, 30.0)
+                         + 10.0 * expectedTrimmedArea90(60.0, 40.0, 40.0);
+  GProp_GProps aResProps;
+  BRepGProp::VolumeProperties(aRes, aResProps);
+  EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15);
+
+  // VARIANT2 check at BOTH vertices of the R2 riser (25,10,0) and (30,10,0).
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(25.0, 10.0, 0.0)));
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(30.0, 10.0, 0.0)));
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_SlopedDraftWall)
+{
+  // Flush stepped block where the narrow section (y in [0, 12], top x=25) has a 10-deg drafted side wall
+  // (tilted inward as z rises: x(z) = 25 - tan(10 deg)*z, bottom z=-4 at x = 25 + 4*tan(10 deg)).
+  const double aTan = std::tan(10.0 * M_PI / 180.0);
+  BRepPrimAPI_MakeBox aLeftBlock(gp_Pnt(-20.0, 0.0, 0.0), gp_Pnt(0.0, 30.0, 65.0));
+
+  // Build drafted narrow half (y in [0, 12]) as a prism along Y of trapezoid in x-z plane.
+  BRepBuilderAPI_MakePolygon aNarrowXZ;
+  aNarrowXZ.Add(gp_Pnt(-20.0, 0.0, -4.0));
+  aNarrowXZ.Add(gp_Pnt(25.0 + 4.0 * aTan, 0.0, -4.0));
+  aNarrowXZ.Add(gp_Pnt(25.0, 0.0, 0.0));
+  aNarrowXZ.Add(gp_Pnt(-20.0, 0.0, 0.0));
+  aNarrowXZ.Close();
+  BRepPrimAPI_MakePrism aNarrowSolid(BRepBuilderAPI_MakeFace(aNarrowXZ.Wire()).Face(),
+                                     gp_Vec(0.0, 12.0, 0.0));
+
+  // Wide half (y in [12, 30], x in [-20, 35], z in [-4, 0]).
+  BRepPrimAPI_MakeBox aWideSolid(gp_Pnt(-20.0, 12.0, -4.0), gp_Pnt(35.0, 30.0, 0.0));
+
+  BRepAlgoAPI_Fuse aF1(aLeftBlock.Shape(), aNarrowSolid.Shape());
+  BRepAlgoAPI_Fuse aF2(aF1.Shape(), aWideSolid.Shape());
+  ShapeUpgrade_UnifySameDomain aUnify(aF2.Shape(), true, true, false);
+  aUnify.Build();
+  TopoDS_Shape aBase = aUnify.Shape();
+
+  TopoDS_Edge aSpineEdge = findEdgeAtXZ(aBase, 0.0, 0.0);
+  TopoDS_Edge aWideEdge  = findEdgeAtXZ(aBase, 35.0, 0.0);
+  ASSERT_FALSE(aSpineEdge.IsNull());
+  ASSERT_FALSE(aWideEdge.IsNull());
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliffExplicit);
+  aFillet.Add(50.0, aSpineEdge);
+  aFillet.AddCliffEdge(1, aWideEdge);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_Side2Overflow)
+{
+  // Mirror across x = z so the stepped floor is on S2 (or swap face order by reflecting across x=0).
+  TopoDS_Edge  aSpineOrig;
+  TopoDS_Shape aBaseOrig =
+    buildCustomSteppedBase(65.0, 10.5, 10.0, 9.5, 25.0, 40.0, 30.0, false, aSpineOrig);
+  ASSERT_FALSE(aSpineOrig.IsNull());
+
+  gp_Trsf aTrsf;
+  aTrsf.SetRotation(gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 1.0, 0.0)), M_PI / 2.0);
+  BRepBuilderAPI_Transform aTransform(aBaseOrig, aTrsf, true);
+  TopoDS_Shape             aBase = aTransform.Shape();
+
+  // After +90 deg rotation around Y: (x, y, z) -> (z, y, -x).
+  // Spine is still (0, y, 0); stepped edges are at x=0, z=-25/-40/-30.
+  TopoDS_Edge aSpineEdge = findEdgeAtXZ(aBase, 0.0, 0.0);
+  TopoDS_Edge aEdge30    = findEdgeAtXZ(aBase, 0.0, -30.0);
+  ASSERT_FALSE(aSpineEdge.IsNull());
+  ASSERT_FALSE(aEdge30.IsNull());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliffExplicit);
+  aFillet.Add(60.0, aSpineEdge);
+  aFillet.AddCliffEdge(1, aEdge30);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  const double aExpAdd =
+    10.5 * expectedTrimmedArea90(60.0, 30.0, 25.0) + 19.5 * expectedTrimmedArea90(60.0, 30.0, 30.0);
+  GProp_GProps aResProps;
+  BRepGProp::VolumeProperties(aRes, aResProps);
+  EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15);
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_SW2026_SixCases_Parity)
+{
+  struct SwCase
+  {
+    const char* Name;
+    double      D3, D2, D1;
+    double      L3, L2, L1;
+    double      SwDGov;
+    bool        CheckExactSwTopology;
+  };
+  const SwCase aCases[] = {
+    {"Case1_Edge3_Longest", 25.0, 40.0, 30.0, 16.0, 7.0, 7.0, 25.0, false},
+    {"Case2_Edge1_Longest", 25.0, 40.0, 30.0, 6.0, 6.0, 18.0, 30.0, false},
+    {"Case3_Edge2_Longest", 25.0, 40.0, 30.0, 6.0, 18.0, 6.0, 40.0, false},
+    {"Case4_EqualLen", 25.0, 40.0, 30.0, 10.0, 10.0, 10.0, 40.0, true},
+    {"Case5_LongerFar", 25.0, 40.0, 30.0, 9.5, 11.5, 9.0, 40.0, false},
+    {"Case6_MonotoneSteps", 25.0, 30.0, 40.0, 6.0, 6.0, 18.0, 40.0, false},
+  };
+
+  for (const SwCase& aC : aCases)
+  {
+    const double aY1 = aC.L3;
+    const double aY2 = aC.L3 + aC.L2;
+    const double aY3 = aC.L3 + aC.L2 + aC.L1;
+
+    // Exact BigBase [-40,20] x [-20,50] matching SolidWorks 2026 & FreeCAD assembly.
+    BRepPrimAPI_MakeBox aBigBase(gp_Pnt(-40.0, -20.0, -4.0), gp_Pnt(20.0, aY3 + 20.0, 0.0));
+    BRepPrimAPI_MakeBox aLeftBlock(gp_Pnt(-20.0, 0.0, 0.0), gp_Pnt(0.0, aY3, 65.0));
+
+    BRepBuilderAPI_MakePolygon aTabPoly;
+    aTabPoly.Add(gp_Pnt(10.0, 0.0, 0.0));
+    aTabPoly.Add(gp_Pnt(aC.D3, 0.0, 0.0));
+    aTabPoly.Add(gp_Pnt(aC.D3, aY1, 0.0));
+    aTabPoly.Add(gp_Pnt(aC.D2, aY1, 0.0));
+    aTabPoly.Add(gp_Pnt(aC.D2, aY2, 0.0));
+    aTabPoly.Add(gp_Pnt(aC.D1, aY2, 0.0));
+    aTabPoly.Add(gp_Pnt(aC.D1, aY3, 0.0));
+    aTabPoly.Add(gp_Pnt(10.0, aY3, 0.0));
+    aTabPoly.Close();
+    BRepPrimAPI_MakePrism aTabPrism(BRepBuilderAPI_MakeFace(aTabPoly.Wire()).Face(),
+                                    gp_Vec(0.0, 0.0, -4.0));
+
+    BRepAlgoAPI_Fuse             aF1(aBigBase.Shape(), aLeftBlock.Shape());
+    BRepAlgoAPI_Fuse             aF2(aF1.Shape(), aTabPrism.Shape());
+    ShapeUpgrade_UnifySameDomain aUnify(aF2.Shape(), true, true, false);
+    aUnify.Build();
+    const TopoDS_Shape aBase = aUnify.Shape();
+
+    const TopoDS_Edge aSpine = findEdgeAtXZ(aBase, 0.0, 0.0);
+    ASSERT_FALSE(aSpine.IsNull()) << aC.Name;
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << aC.Name;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << aC.Name;
+    EXPECT_TRUE(checkBopValid(aRes)) << aC.Name;
+
+    int aCylCount = 0;
+    for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+    {
+      if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+      {
+        ++aCylCount;
+      }
+    }
+    EXPECT_EQ(aCylCount, 1) << aC.Name;
+
+    const double aExpAdd = aC.L3 * expectedTrimmedArea90(60.0, aC.SwDGov, aC.D3)
+                           + aC.L2 * expectedTrimmedArea90(60.0, aC.SwDGov, aC.D2)
+                           + aC.L1 * expectedTrimmedArea90(60.0, aC.SwDGov, aC.D1);
+    GProp_GProps aVolProps, aSurfProps;
+    BRepGProp::VolumeProperties(aRes, aVolProps);
+    BRepGProp::SurfaceProperties(aRes, aSurfProps);
+    EXPECT_NEAR(aVolProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.1) << aC.Name;
+
+    if (aC.CheckExactSwTopology)
+    {
+      // Live SolidWorks 2026 COM measurement for Case 4:
+      // volume = 74849.362527 mm^3, area = 17438.435989 mm^2, faces = 20, edges = 52.
+      // OCCT matches volume, area, and face count identically; +2 edges (54 vs 52) are the
+      // intentional VARIANT1 fallback splits at the two OnSame outer-tab corners (25,0,0) and (30,30,0).
+      EXPECT_NEAR(aVolProps.Mass(), 74849.362527, 0.05) << aC.Name;
+      EXPECT_NEAR(aSurfProps.Mass(), 17438.435989, 0.05) << aC.Name;
+      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces, aEdges;
+      TopExp::MapShapes(aRes, TopAbs_FACE, aFaces);
+      TopExp::MapShapes(aRes, TopAbs_EDGE, aEdges);
+      EXPECT_EQ(aFaces.Extent(), 20) << aC.Name;
+      EXPECT_EQ(aEdges.Extent(), 54) << aC.Name;
+    }
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_LengthAndDist_ThresholdAndScale)
+{
+  // Threshold flip around L3 / L2 = d2 / d3 = 40 / 25 = 1.60.
+  struct FlipCase
+  {
+    double L3, L2, L1, ExpDGov;
+  };
+  const FlipCase aFlips[] = {
+    {15.5, 10.0, 4.5, 40.0}, // 15.5*25 = 387.5 < 10*40 = 400 -> d=40
+    {16.5, 10.0, 3.5, 25.0}, // 16.5*25 = 412.5 > 10*40 = 400 -> d=25
+  };
+  for (const FlipCase& aC : aFlips)
+  {
+    TopoDS_Edge  aSpine;
+    TopoDS_Shape aBase =
+      buildCustomSteppedBase(65.0, aC.L3, aC.L2, aC.L1, 25.0, 40.0, 30.0, true, aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+    EXPECT_TRUE(checkBopValid(aRes));
+
+    const double aExpAdd = aC.L3 * expectedTrimmedArea90(60.0, aC.ExpDGov, 25.0)
+                           + aC.L2 * expectedTrimmedArea90(60.0, aC.ExpDGov, 40.0)
+                           + aC.L1 * expectedTrimmedArea90(60.0, aC.ExpDGov, 30.0);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15);
+  }
+
+  // Scale invariance at 0.1x and 10.0x.
+  for (const double aScale : {0.1, 10.0})
+  {
+    TopoDS_Edge  aSpineOrig;
+    TopoDS_Shape aBaseOrig =
+      buildCustomSteppedBase(65.0, 10.0, 10.0, 10.0, 25.0, 40.0, 30.0, true, aSpineOrig);
+    ASSERT_FALSE(aSpineOrig.IsNull());
+
+    gp_Trsf aTrsf;
+    aTrsf.SetScale(gp_Pnt(0.0, 0.0, 0.0), aScale);
+    BRepBuilderAPI_Transform aScaled(aBaseOrig, aTrsf, true);
+    const TopoDS_Shape       aBase  = aScaled.Shape();
+    const TopoDS_Edge        aSpine = findEdgeAtXZ(aBase, 0.0, 0.0);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(60.0 * aScale, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "scale=" << aScale;
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << "scale=" << aScale;
+    EXPECT_TRUE(checkBopValid(aRes)) << "scale=" << aScale;
+
+    const double aExpAdd =
+      (10.0 * expectedTrimmedArea90(60.0, 40.0, 25.0)
+       + 10.0 * expectedTrimmedArea90(60.0, 40.0, 40.0)
+       + 10.0 * expectedTrimmedArea90(60.0, 40.0, 30.0))
+      * aScale * aScale * aScale;
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.2 * aScale * aScale * aScale)
+      << "scale=" << aScale;
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_RadiusSweep_Progressive)
+{
+  TopoDS_Edge  aSpine;
+  TopoDS_Shape aBase =
+    buildCustomSteppedBase(85.0, 10.0, 10.0, 10.0, 25.0, 40.0, 30.0, true, aSpine);
+  ASSERT_FALSE(aSpine.IsNull());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+  struct RadCase
+  {
+    double R;
+    double ExpDGov;
+  };
+  const RadCase aCases[] = {
+    {20.0, 20.0}, // unclamped free rolling ball
+    {25.0, 25.0}, // exact tangency to edge 3
+    {28.0, 25.0}, // only edge 3 in band
+    {35.0, 30.0}, // edges 3 & 1 in band -> d=30 wins (300 > 250)
+    {42.0, 40.0}, // all 3 in band -> d=40 wins (400 > 300 > 250)
+    {60.0, 40.0},
+    {75.0, 40.0},
+  };
+
+  for (const RadCase& aC : aCases)
+  {
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(aC.R, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "R=" << aC.R;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << "R=" << aC.R;
+    EXPECT_TRUE(checkBopValid(aRes)) << "R=" << aC.R;
+
+    int aCylCount = 0;
+    for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+    {
+      if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+      {
+        ++aCylCount;
+      }
+    }
+    EXPECT_EQ(aCylCount, 1) << "R=" << aC.R;
+
+    const double aExpAdd = 10.0 * expectedTrimmedArea90(aC.R, aC.ExpDGov, 25.0)
+                           + 10.0 * expectedTrimmedArea90(aC.R, aC.ExpDGov, 40.0)
+                           + 10.0 * expectedTrimmedArea90(aC.R, aC.ExpDGov, 30.0);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.2) << "R=" << aC.R;
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_FourStepSawtooth_TripleOverhang)
+{
+  // 4-step sawtooth: d = (22, 40, 26, 32), L = (6, 12, 6, 6) -> d_gov = 40 (triple ov_notch + R1 & R2 risers).
+  BRepPrimAPI_MakeBox aBigBase(gp_Pnt(-40.0, -20.0, -4.0), gp_Pnt(20.0, 50.0, 0.0));
+  BRepPrimAPI_MakeBox aLeftBlock(gp_Pnt(-20.0, 0.0, 0.0), gp_Pnt(0.0, 30.0, 65.0));
+
+  BRepBuilderAPI_MakePolygon aTabPoly;
+  aTabPoly.Add(gp_Pnt(10.0, 0.0, 0.0));
+  aTabPoly.Add(gp_Pnt(22.0, 0.0, 0.0));
+  aTabPoly.Add(gp_Pnt(22.0, 6.0, 0.0));
+  aTabPoly.Add(gp_Pnt(40.0, 6.0, 0.0));
+  aTabPoly.Add(gp_Pnt(40.0, 18.0, 0.0));
+  aTabPoly.Add(gp_Pnt(26.0, 18.0, 0.0));
+  aTabPoly.Add(gp_Pnt(26.0, 24.0, 0.0));
+  aTabPoly.Add(gp_Pnt(32.0, 24.0, 0.0));
+  aTabPoly.Add(gp_Pnt(32.0, 30.0, 0.0));
+  aTabPoly.Add(gp_Pnt(10.0, 30.0, 0.0));
+  aTabPoly.Close();
+  BRepPrimAPI_MakePrism aTabPrism(BRepBuilderAPI_MakeFace(aTabPoly.Wire()).Face(),
+                                  gp_Vec(0.0, 0.0, -4.0));
+
+  BRepAlgoAPI_Fuse             aF1(aBigBase.Shape(), aLeftBlock.Shape());
+  BRepAlgoAPI_Fuse             aF2(aF1.Shape(), aTabPrism.Shape());
+  ShapeUpgrade_UnifySameDomain aUnify(aF2.Shape(), true, true, false);
+  aUnify.Build();
+  const TopoDS_Shape aBase  = aUnify.Shape();
+  const TopoDS_Edge  aSpine = findEdgeAtXZ(aBase, 0.0, 0.0);
+  ASSERT_FALSE(aSpine.IsNull());
+
+  GProp_GProps aBaseProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+  aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+  aFillet.Add(60.0, aSpine);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  int aCylCount = 0;
+  for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+  {
+    if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+    {
+      ++aCylCount;
+    }
+  }
+  EXPECT_EQ(aCylCount, 1);
+
+  const double aExpAdd = 6.0 * expectedTrimmedArea90(60.0, 40.0, 22.0)
+                         + 12.0 * expectedTrimmedArea90(60.0, 40.0, 40.0)
+                         + 6.0 * expectedTrimmedArea90(60.0, 40.0, 26.0)
+                         + 6.0 * expectedTrimmedArea90(60.0, 40.0, 32.0);
+  GProp_GProps aResProps;
+  BRepGProp::VolumeProperties(aRes, aResProps);
+  EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15);
+
+  // VARIANT2 check at all 4 riser corners on z = 0.
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(22.0, 6.0, 0.0)));
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(26.0, 18.0, 0.0)));
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(26.0, 24.0, 0.0)));
+  EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(32.0, 24.0, 0.0)));
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_Non90Dihedral_Obtuse120_And_Acute75)
+{
+  struct AngleCase
+  {
+    const char* Name;
+    double      LeanDeg; // +30 -> 120 deg obtuse (leans toward -X); -15 -> 75 deg acute (leans toward +X)
+    double      H;
+    double      R;
+  };
+  const AngleCase aCases[] = {
+    {"Obtuse120", +30.0, 120.0, 90.0},
+    {"Acute75", -15.0, 80.0, 35.0},
+  };
+
+  for (const AngleCase& aC : aCases)
+  {
+    const double aDxLean = -aC.H * std::tan(aC.LeanDeg * M_PI / 180.0);
+
+    // Sloped wall block in XZ plane extruded along +Y [0, 30].
+    BRepBuilderAPI_MakePolygon aWallXZ;
+    aWallXZ.Add(gp_Pnt(-30.0, 0.0, 0.0));
+    aWallXZ.Add(gp_Pnt(0.0, 0.0, 0.0));
+    aWallXZ.Add(gp_Pnt(aDxLean, 0.0, aC.H));
+    aWallXZ.Add(gp_Pnt(aDxLean - 30.0, 0.0, aC.H));
+    aWallXZ.Close();
+    BRepPrimAPI_MakePrism aWallSolid(BRepBuilderAPI_MakeFace(aWallXZ.Wire()).Face(),
+                                     gp_Vec(0.0, 30.0, 0.0));
+
+    // Flush 3-step floor d=(25, 40, 30), L=(10, 10, 10), z in [-4, 0].
+    BRepBuilderAPI_MakePolygon aTabPoly;
+    aTabPoly.Add(gp_Pnt(-30.0, 0.0, 0.0));
+    aTabPoly.Add(gp_Pnt(25.0, 0.0, 0.0));
+    aTabPoly.Add(gp_Pnt(25.0, 10.0, 0.0));
+    aTabPoly.Add(gp_Pnt(40.0, 10.0, 0.0));
+    aTabPoly.Add(gp_Pnt(40.0, 20.0, 0.0));
+    aTabPoly.Add(gp_Pnt(30.0, 20.0, 0.0));
+    aTabPoly.Add(gp_Pnt(30.0, 30.0, 0.0));
+    aTabPoly.Add(gp_Pnt(-30.0, 30.0, 0.0));
+    aTabPoly.Close();
+    BRepPrimAPI_MakePrism aTabPrism(BRepBuilderAPI_MakeFace(aTabPoly.Wire()).Face(),
+                                    gp_Vec(0.0, 0.0, -4.0));
+
+    BRepAlgoAPI_Fuse             aFuse(aWallSolid.Shape(), aTabPrism.Shape());
+    ShapeUpgrade_UnifySameDomain aUnify(aFuse.Shape(), true, true, false);
+    aUnify.Build();
+    const TopoDS_Shape aBase  = aUnify.Shape();
+    const TopoDS_Edge  aSpine = findEdgeAtXZ(aBase, 0.0, 0.0);
+    ASSERT_FALSE(aSpine.IsNull()) << aC.Name;
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(aC.R, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << aC.Name;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << aC.Name;
+    EXPECT_TRUE(checkBopValid(aRes)) << aC.Name;
+
+    int aCylCount = 0;
+    for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+    {
+      if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+      {
+        ++aCylCount;
+      }
+    }
+    EXPECT_EQ(aCylCount, 1) << aC.Name;
+
+    // VARIANT2 check at both interior risers.
+    EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(25.0, 10.0, 0.0))) << aC.Name;
+    EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(30.0, 20.0, 0.0))) << aC.Name;
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_FloorWithInnerHole_Preserved)
+{
+  TopoDS_Edge  aSpineOrig;
+  TopoDS_Shape aBaseOrig =
+    buildCustomSteppedBase(65.0, 10.0, 10.0, 10.0, 25.0, 40.0, 30.0, true, aSpineOrig);
+  ASSERT_FALSE(aSpineOrig.IsNull());
+
+  // Cut a vertical through-hole (r=2.5) on the SAME top floor face outside the fillet sweep band.
+  gp_Ax2                   aHoleAx(gp_Pnt(10.0, -15.0, -5.0), gp_Dir(0.0, 0.0, 1.0));
+  BRepPrimAPI_MakeCylinder aHoleCyl(aHoleAx, 2.5, 6.0);
+  BRepAlgoAPI_Cut          aCut(aBaseOrig, aHoleCyl.Shape());
+  ASSERT_TRUE(aCut.IsDone());
+  const TopoDS_Shape aBase  = aCut.Shape();
+  const TopoDS_Edge  aSpine = findEdgeAtXZ(aBase, 0.0, 0.0);
+  ASSERT_FALSE(aSpine.IsNull());
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+  aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+  aFillet.Add(60.0, aSpine);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  int aCylCount = 0;
+  for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+  {
+    if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+    {
+      ++aCylCount;
+    }
+  }
+  // 1 fillet cylinder + 1 preserved through-hole cylinder.
+  EXPECT_EQ(aCylCount, 2);
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_SimultaneousTwoEdgeFillet)
+{
+  TopoDS_Edge  aSpine;
+  TopoDS_Shape aBase =
+    buildCustomSteppedBase(65.0, 10.0, 10.0, 10.0, 25.0, 40.0, 30.0, true, aSpine);
+  ASSERT_FALSE(aSpine.IsNull());
+
+  const TopoDS_Edge aBackTopEdge = findEdgeAtXZ(aBase, -20.0, 65.0);
+  ASSERT_FALSE(aBackTopEdge.IsNull());
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+  aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+  aFillet.Add(60.0, aSpine);
+  aFillet.Add(5.0, aBackTopEdge);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  int aCylCount = 0;
+  for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+  {
+    if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+    {
+      ++aCylCount;
+    }
+  }
+  EXPECT_EQ(aCylCount, 2);
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_AcuteAngles_30_45_60_80_Matrix)
+{
+  auto buildAcuteStepped = [](const double theAngleDeg,
+                              const double theH,
+                              const double theD3,
+                              const double theD2,
+                              const double theD1,
+                              const double theL3,
+                              const double theL2,
+                              const double theL1,
+                              TopoDS_Edge& theOutSpine) -> TopoDS_Shape {
+    const double aTh    = theAngleDeg * M_PI / 180.0;
+    const double aDxTop = theH / std::tan(aTh);
+    const double aY1    = theL3;
+    const double aY2    = theL3 + theL2;
+    const double aY3    = theL3 + theL2 + theL1;
+
+    BRepPrimAPI_MakeBox aBigBase(gp_Pnt(-40.0, -20.0, -4.0), gp_Pnt(20.0, aY3 + 20.0, 0.0));
+
+    BRepBuilderAPI_MakePolygon aWallXZ;
+    aWallXZ.Add(gp_Pnt(-20.0, 0.0, 0.0));
+    aWallXZ.Add(gp_Pnt(0.0, 0.0, 0.0));
+    aWallXZ.Add(gp_Pnt(aDxTop, 0.0, theH));
+    aWallXZ.Add(gp_Pnt(aDxTop - 20.0, 0.0, theH));
+    aWallXZ.Close();
+    BRepPrimAPI_MakePrism aWallSolid(BRepBuilderAPI_MakeFace(aWallXZ.Wire()).Face(),
+                                     gp_Vec(0.0, aY3, 0.0));
+
+    BRepBuilderAPI_MakePolygon aTabPoly;
+    aTabPoly.Add(gp_Pnt(10.0, 0.0, 0.0));
+    aTabPoly.Add(gp_Pnt(theD3, 0.0, 0.0));
+    aTabPoly.Add(gp_Pnt(theD3, aY1, 0.0));
+    aTabPoly.Add(gp_Pnt(theD2, aY1, 0.0));
+    aTabPoly.Add(gp_Pnt(theD2, aY2, 0.0));
+    aTabPoly.Add(gp_Pnt(theD1, aY2, 0.0));
+    aTabPoly.Add(gp_Pnt(theD1, aY3, 0.0));
+    aTabPoly.Add(gp_Pnt(10.0, aY3, 0.0));
+    aTabPoly.Close();
+    BRepPrimAPI_MakePrism aTabPrism(BRepBuilderAPI_MakeFace(aTabPoly.Wire()).Face(),
+                                    gp_Vec(0.0, 0.0, -4.0));
+
+    BRepAlgoAPI_Fuse             aF1(aBigBase.Shape(), aWallSolid.Shape());
+    BRepAlgoAPI_Fuse             aF2(aF1.Shape(), aTabPrism.Shape());
+    ShapeUpgrade_UnifySameDomain aUnify(aF2.Shape(), true, true, false);
+    aUnify.Build();
+    const TopoDS_Shape aBase = aUnify.Shape();
+    theOutSpine              = findEdgeAtXZ(aBase, 0.0, 0.0);
+    return aBase;
+  };
+
+  struct AcuteCase
+  {
+    const char* Name;
+    double      AngleDeg;
+    double      H, R;
+    double      D3, D2, D1;
+    double      L3, L2, L1;
+    double      ExpDGov;
+  };
+
+  const AcuteCase aValidCases[] = {
+    {"80deg_G1_Near", 80.0, 70.0, 50.0, 25.0, 40.0, 30.0, 16.0, 7.0, 7.0, 25.0},
+    {"80deg_G2_Mid", 80.0, 70.0, 50.0, 25.0, 40.0, 30.0, 6.0, 6.0, 18.0, 30.0},
+    {"80deg_G3_Far", 80.0, 70.0, 50.0, 25.0, 40.0, 30.0, 6.0, 18.0, 6.0, 40.0},
+    {"60deg_G1_Near", 60.0, 50.0, 25.0, 25.0, 40.0, 30.0, 16.0, 7.0, 7.0, 25.0},
+    {"60deg_G2_Mid", 60.0, 50.0, 25.0, 25.0, 40.0, 30.0, 6.0, 6.0, 18.0, 30.0},
+    {"60deg_G3_Far", 60.0, 50.0, 25.0, 25.0, 40.0, 30.0, 6.0, 18.0, 6.0, 40.0},
+    {"45deg_G1_Near", 45.0, 42.0, 18.0, 32.0, 40.0, 35.0, 16.0, 7.0, 7.0, 32.0},
+    {"45deg_G2_Mid", 45.0, 42.0, 18.0, 32.0, 40.0, 35.0, 6.0, 6.0, 18.0, 35.0},
+    {"45deg_G3_Far", 45.0, 42.0, 18.0, 32.0, 40.0, 35.0, 6.0, 18.0, 6.0, 40.0},
+    {"30deg_G1_Near", 30.0, 30.0, 11.5, 37.0, 40.0, 38.5, 16.0, 7.0, 7.0, 37.0},
+    {"30deg_G2_Mid", 30.0, 30.0, 11.5, 37.0, 40.0, 38.5, 6.0, 6.0, 18.0, 38.5},
+    {"30deg_G3_Far", 30.0, 30.0, 11.5, 37.0, 40.0, 38.5, 6.0, 18.0, 6.0, 40.0},
+    // Overhanging-lip double-root valid case (x_min < x_w < x_P2): still clean & non-self-intersecting!
+    {"45deg_OverhangLip_Mid", 45.0, 45.0, 20.0, 25.0, 40.0, 30.0, 6.0, 6.0, 18.0, 30.0},
+  };
+
+  for (const AcuteCase& aC : aValidCases)
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase =
+      buildAcuteStepped(aC.AngleDeg, aC.H, aC.D3, aC.D2, aC.D1, aC.L3, aC.L2, aC.L1, aSpine);
+    ASSERT_FALSE(aSpine.IsNull()) << aC.Name;
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(aC.R, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << aC.Name;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << aC.Name;
+    EXPECT_TRUE(checkBopValid(aRes)) << aC.Name;
+
+    int aCylCount = 0;
+    for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+    {
+      if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+      {
+        ++aCylCount;
+      }
+    }
+    EXPECT_EQ(aCylCount, 1) << aC.Name;
+
+    const double aExpAdd =
+      aC.L3 * expectedTrimmedAreaGeneral(aC.R, aC.AngleDeg, aC.ExpDGov, aC.D3)
+      + aC.L2 * expectedTrimmedAreaGeneral(aC.R, aC.AngleDeg, aC.ExpDGov, aC.D2)
+      + aC.L1 * expectedTrimmedAreaGeneral(aC.R, aC.AngleDeg, aC.ExpDGov, aC.D1);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15) << aC.Name;
+
+    // VARIANT2 check on interior overhanging risers.
+    if (aC.D3 < aC.ExpDGov - 0.1)
+    {
+      EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(aC.D3, aC.L3, 0.0))) << aC.Name;
+    }
+    if (aC.D1 < aC.ExpDGov - 0.1)
+    {
+      EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(aC.D1, aC.L3 + aC.L2, 0.0))) << aC.Name;
+    }
+  }
+
+  // Geometrically unreachable x_w < x_min_cyl cases must fail cleanly with ChFiDS_RadiusTooLarge.
+  const AcuteCase aMissCases[] = {
+    {"45deg_MissCyl_d25", 45.0, 45.0, 20.0, 25.0, 40.0, 30.0, 6.0, 18.0, 6.0, 40.0},
+    {"30deg_MissCyl_d25", 30.0, 35.0, 16.0, 25.0, 40.0, 30.0, 6.0, 18.0, 6.0, 40.0},
+  };
+  for (const AcuteCase& aC : aMissCases)
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase =
+      buildAcuteStepped(aC.AngleDeg, aC.H, aC.D3, aC.D2, aC.D1, aC.L3, aC.L2, aC.L1, aSpine);
+    ASSERT_FALSE(aSpine.IsNull()) << aC.Name;
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    aFillet.Add(aC.R, aSpine);
+    aFillet.Build();
+    EXPECT_FALSE(aFillet.IsDone()) << aC.Name;
+    EXPECT_EQ(aFillet.StripeStatus(1), ChFiDS_RadiusTooLarge) << aC.Name;
+  }
+}
+

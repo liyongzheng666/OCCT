@@ -373,6 +373,14 @@ ChFi3d_Builder::ChFi3d_Builder(const TopoDS_Shape& S, const double Ta)
     {
       setCliffSelectPolicy(ChFi3d_CliffSelectMaxLength);
     }
+    else if (std::strcmp(aPolicyEnv, "len_dist") == 0)
+    {
+      setCliffSelectPolicy(ChFi3d_CliffSelectLengthAndDist);
+    }
+    else if (std::strcmp(aPolicyEnv, "keepsurf") == 0)
+    {
+      setCliffSelectPolicy(ChFi3d_CliffSelectKeepSurface);
+    }
   }
 }
 
