@@ -224,6 +224,20 @@ ChFi3d_CliffSelectPolicy ChFi3d_FilBuilder::GetCliffSelectPolicy() const
 
 //=================================================================================================
 
+void ChFi3d_FilBuilder::SetKeepFeatures(const bool theKeep)
+{
+  setKeepFeatures(theKeep);
+}
+
+//=================================================================================================
+
+bool ChFi3d_FilBuilder::GetKeepFeatures() const
+{
+  return keepFeatures();
+}
+
+//=================================================================================================
+
 void ChFi3d_FilBuilder::AddCliffEdge(const int IC, const TopoDS_Edge& E)
 {
   if (IC < 1 || IC > NbElements())

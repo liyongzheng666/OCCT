@@ -60,6 +60,8 @@ class gp_Pnt2d;
 class ChFiDS_CommonPoint;
 class TopoDS_Face;
 class AppBlend_Approx;
+class BRepTools_History;
+class ChFi3d_InnerHoleHandler;
 class Geom2d_Curve;
 
 //! Root class for calculation of surfaces (fillets,
@@ -141,6 +143,16 @@ public:
 
   //! Advanced function for the history
   Standard_EXPORT const NCollection_List<TopoDS_Shape>& Generated(const TopoDS_Shape& EouV);
+
+  //! Returns true if a composed post-processing history (e.g., inner-hole feature preservation)
+  //! is active on this builder.
+  Standard_EXPORT bool hasPostHistory() const;
+
+  //! Returns modified shapes from the composed post-processing history.
+  Standard_EXPORT const NCollection_List<TopoDS_Shape>& postModified(const TopoDS_Shape& theS);
+
+  //! Returns true if the shape was deleted in the composed post-processing history.
+  Standard_EXPORT bool postIsDeleted(const TopoDS_Shape& theS) const;
 
   //! Returns the number of contours on which the calculation
   //! has failed.
@@ -770,26 +782,20 @@ protected:
   bool                                                                              hasresult;
   ChFi3d_OverflowMode                                                               myOverflowMode;
 
-  ChFi3d_CliffSelectPolicy                          cliffSelectPolicy() const;
-  void                                              setCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy);
-  NCollection_DataMap<int, ChFi3d_CliffPlan>&       cliffPlans();
-  const NCollection_DataMap<int, ChFi3d_CliffPlan>& cliffPlans() const;
+  ChFi3d_CliffSelectPolicy                           cliffSelectPolicy() const;
+  void                                               setCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy);
+  bool                                               keepFeatures() const;
+  void                                               setKeepFeatures(const bool theKeep);
+  bool                                               inInnerHolePass() const;
+  void                                               setInInnerHolePass(const bool theFlag);
+  occ::handle<BRepTools_History>                     postHistory() const;
+  void                                               setPostHistory(const occ::handle<BRepTools_History>& theHist);
+  NCollection_DataMap<int, ChFi3d_CliffPlan>&        cliffPlans();
+  const NCollection_DataMap<int, ChFi3d_CliffPlan>&  cliffPlans() const;
+
+  friend class ChFi3d_InnerHoleHandler;
 
 private:
-  Standard_EXPORT bool PerformOverhangEndCorner(const int                         theIndex,
-                                                const occ::handle<ChFiDS_Stripe>& theStripe,
-                                                occ::handle<ChFiDS_SurfData>&     theFd,
-                                                const bool                        theIsFirst,
-                                                ChFi3d_CliffPlan&                 thePlan,
-                                                const bool                        thePrepareOnSame);
-
-  Standard_EXPORT bool PerformCliffMultiFaceEndCorner(const int                         theIndex,
-                                                      const occ::handle<ChFiDS_Stripe>& theStripe,
-                                                      occ::handle<ChFiDS_SurfData>&     theFd,
-                                                      const bool                        theIsFirst,
-                                                      ChFi3d_CliffPlan&                 thePlan,
-                                                      const bool                        thePrepareOnSame);
-
   Standard_EXPORT bool FaceTangency(const TopoDS_Edge&   E0,
                                     const TopoDS_Edge&   E1,
                                     const TopoDS_Vertex& V) const;
@@ -805,6 +811,20 @@ private:
   Standard_EXPORT void PerformSingularCorner(const int Index);
 
   Standard_EXPORT void PerformOneCorner(const int Index, const bool PrepareOnSame = false);
+
+  Standard_EXPORT bool PerformOverhangEndCorner(const int                         theIndex,
+                                                const occ::handle<ChFiDS_Stripe>& theStripe,
+                                                occ::handle<ChFiDS_SurfData>&     theFd,
+                                                const bool                        theIsFirst,
+                                                ChFi3d_CliffPlan&                 thePlan,
+                                                const bool                        thePrepareOnSame);
+
+  Standard_EXPORT bool PerformCliffMultiFaceEndCorner(const int                         theIndex,
+                                                      const occ::handle<ChFiDS_Stripe>& theStripe,
+                                                      occ::handle<ChFiDS_SurfData>&     theFd,
+                                                      const bool                        theIsFirst,
+                                                      ChFi3d_CliffPlan&                 thePlan,
+                                                      const bool                        thePrepareOnSame);
 
   Standard_EXPORT void IntersectMoreCorner(const int Index);
 

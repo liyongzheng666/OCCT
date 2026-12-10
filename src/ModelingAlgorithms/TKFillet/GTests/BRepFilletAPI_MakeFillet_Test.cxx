@@ -2426,35 +2426,84 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_NonTargetObstacleGuardrails)
     EXPECT_EQ(aCylCount, 2); // 1 fillet cylinder + 1 preserved through-hole
   }
 
-  // 3) Obstacles strictly intruding inside [0, d_gov] cleanly refuse under Guardrail 4.
+  // 3) Obstacles strictly intruding inside [0, d_gov]:
+  //    - G8_01 (rect slot) and G8_02 (circle hole) succeed when KeepFeatures=true (V2-4)
+  //      and cleanly refuse when KeepFeatures=false (through-hole cannot be capped on one side).
+  //    - G8_06 (concave raised boss on floor) succeeds for both KeepFeatures=true (preserved)
+  //      and KeepFeatures=false (absorbed cleanly).
+  //    - G8_05 (oblique outer edge) still cleanly refuses.
   struct RefusalCase
   {
     const char*                            Name;
     std::vector<std::pair<double, double>> Outer;
     TopoDS_Shape                           Cut;
     TopoDS_Shape                           Add;
+    bool                                   KeepFeatures;
   };
   const std::vector<std::pair<double, double>> aObliqueOuter = {
     {-40.0, -20.0}, {20.0, -20.0}, {20.0, 0.0},  {25.0, 0.0},  {25.0, 10.0},
     {40.0, 20.0},   {40.0, 30.0},  {20.0, 30.0}, {20.0, 50.0}, {-40.0, 50.0},
   };
   const RefusalCase aRefusals[] = {
-    {"G8_01_InnerRectSlot", aG0Outer, BRepPrimAPI_MakeBox(gp_Pnt(10.0, 11.0, -7.0), 6.0, 8.0, 10.0).Shape(), TopoDS_Shape()},
-    {"G8_02_InnerCircleHole", aG0Outer, BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(12.0, 15.0, -7.0), gp_Dir(0, 0, 1)), 3.5, 10.0).Shape(), TopoDS_Shape()},
-    {"G8_05_ObliqueEdge", aObliqueOuter, TopoDS_Shape(), TopoDS_Shape()},
-    {"G8_06_RaisedBoss", aG0Outer, TopoDS_Shape(), BRepPrimAPI_MakeBox(gp_Pnt(32.0, 12.0, 0.0), 6.0, 6.0, 15.0).Shape()},
+    {"G8_01b_InnerRectSlot_NoKeep", aG0Outer, BRepPrimAPI_MakeBox(gp_Pnt(10.0, 11.0, -7.0), 6.0, 8.0, 10.0).Shape(), TopoDS_Shape(), false},
+    {"G8_02b_InnerCircleHole_NoKeep", aG0Outer, BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(12.0, 15.0, -7.0), gp_Dir(0, 0, 1)), 3.5, 10.0).Shape(), TopoDS_Shape(), false},
+    {"G8_05_ObliqueEdge", aObliqueOuter, TopoDS_Shape(), TopoDS_Shape(), true},
   };
   for (const RefusalCase& aRC : aRefusals)
   {
-    TopoDS_Edge        aSpine;
-    const TopoDS_Shape aBase = makePlateAndWall(aRC.Outer, aSpine, aRC.Cut, aRC.Add);
+    TopoDS_Edge              aSpine;
+    const TopoDS_Shape       aBase = makePlateAndWall(aRC.Outer, aSpine, aRC.Cut, aRC.Add);
     ASSERT_FALSE(aSpine.IsNull()) << aRC.Name;
     BRepFilletAPI_MakeFillet aFillet(aBase);
     aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetKeepFeatures(aRC.KeepFeatures);
     aFillet.Add(60.0, aSpine);
     aFillet.Build();
     EXPECT_FALSE(aFillet.IsDone()) << aRC.Name << " should cleanly refuse";
     EXPECT_EQ(aFillet.StripeStatus(1), ChFiDS_RadiusTooLarge) << aRC.Name;
+  }
+
+  // G8_02 with KeepFeatures=true extends circular through-hole through cliff fillet (matching SW 2026).
+  {
+    TopoDS_Shape aHole =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(12.0, 15.0, -7.0), gp_Dir(0, 0, 1)), 3.5, 10.0).Shape();
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = makePlateAndWall(aG0Outer, aSpine, aHole);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.SetKeepFeatures(true);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "G8_02 with KeepFeatures=true should succeed";
+    EXPECT_TRUE(BRepCheck_Analyzer(aFillet.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFillet.Shape()));
+  }
+
+  // G8_06 raised boss on horizontal floor: KeepFeatures=true preserves boss, KeepFeatures=false absorbs it.
+  {
+    TopoDS_Shape aBoss = BRepPrimAPI_MakeBox(gp_Pnt(32.0, 12.0, 0.0), 6.0, 6.0, 15.0).Shape();
+    TopoDS_Edge  aSpine;
+    const TopoDS_Shape aBase = makePlateAndWall(aG0Outer, aSpine, TopoDS_Shape(), aBoss);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    BRepFilletAPI_MakeFillet aFilKeep(aBase);
+    aFilKeep.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilKeep.SetKeepFeatures(true);
+    aFilKeep.Add(60.0, aSpine);
+    aFilKeep.Build();
+    ASSERT_TRUE(aFilKeep.IsDone()) << "G8_06 with KeepFeatures=true should succeed";
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKeep.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKeep.Shape()));
+
+    BRepFilletAPI_MakeFillet aFilAbsorb(aBase);
+    aFilAbsorb.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilAbsorb.SetKeepFeatures(false);
+    aFilAbsorb.Add(60.0, aSpine);
+    aFilAbsorb.Build();
+    ASSERT_TRUE(aFilAbsorb.IsDone()) << "G8_06 with KeepFeatures=false should absorb cleanly";
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilAbsorb.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilAbsorb.Shape()));
   }
 }
 
@@ -2714,3 +2763,296 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffSlantedEnd_V1GuardrailRefusals)
     EXPECT_EQ(aFillet.StripeStatus(1), ChFiDS_RadiusTooLarge) << aC.Name;
   }
 }
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffInnerHole_ThroughBlindSlotAndPartial)
+{
+  const std::vector<std::pair<double, double>> aSlanted = {{0.0, 0.0}, {40.0, 0.0}, {40.0, 40.0}, {8.0, 40.0}};
+
+  // 1) H1: Circular through-hole on slanted boss (KeepFeatures=true succeeds, KeepFeatures=false refuses)
+  {
+    const TopoDS_Shape aHole =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, -32.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 5.5, 40.0).Shape();
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpine, aHole);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFilKeep(aBase);
+    aFilKeep.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilKeep.SetKeepFeatures(true);
+    aFilKeep.Add(45.0, aSpine);
+    aFilKeep.Build();
+    ASSERT_TRUE(aFilKeep.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKeep.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKeep.Shape()));
+    GProp_GProps aResP;
+    BRepGProp::VolumeProperties(aFilKeep.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 15384.91, 0.25);
+
+    BRepFilletAPI_MakeFillet aFilNoKeep(aBase);
+    aFilNoKeep.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilNoKeep.SetKeepFeatures(false);
+    aFilNoKeep.Add(45.0, aSpine);
+    aFilNoKeep.Build();
+    EXPECT_FALSE(aFilNoKeep.IsDone());
+    EXPECT_EQ(aFilNoKeep.StripeStatus(1), ChFiDS_RadiusTooLarge);
+  }
+
+  // 2) H4: Blind circular hole (depth=10): KeepFeatures=true extends, KeepFeatures=false absorbs cleanly
+  {
+    const TopoDS_Shape aBlind =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, -10.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 5.5, 10.0).Shape();
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpine, aBlind);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFilKeep(aBase);
+    aFilKeep.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilKeep.SetKeepFeatures(true);
+    aFilKeep.Add(45.0, aSpine);
+    aFilKeep.Build();
+    ASSERT_TRUE(aFilKeep.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKeep.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKeep.Shape()));
+    GProp_GProps aResKeepP;
+    BRepGProp::VolumeProperties(aFilKeep.Shape(), aResKeepP);
+    EXPECT_NEAR(aResKeepP.Mass() - aBaseP.Mass(), 15384.88, 0.25);
+
+    BRepFilletAPI_MakeFillet aFilAbsorb(aBase);
+    aFilAbsorb.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilAbsorb.SetKeepFeatures(false);
+    aFilAbsorb.Add(45.0, aSpine);
+    aFilAbsorb.Build();
+    ASSERT_TRUE(aFilAbsorb.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilAbsorb.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilAbsorb.Shape()));
+    GProp_GProps aResAbsP;
+    BRepGProp::VolumeProperties(aFilAbsorb.Shape(), aResAbsP);
+    EXPECT_NEAR(aResAbsP.Mass() - aBaseP.Mass(), 17043.40, 0.25);
+  }
+
+  // 3) H6: Partial-cut circular hole at R=25 < H=40
+  {
+    const TopoDS_Shape aHole =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, -32.0, 24.0), gp_Dir(0.0, 1.0, 0.0)), 5.5, 40.0).Shape();
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpine, aHole);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(25.0, aSpine);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    GProp_GProps aResP;
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 5202.42, 0.25);
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffInnerFeatures_ArbitraryCavitiesAndRaisedBosses)
+{
+  const std::vector<std::pair<double, double>> aSlanted = {{0.0, 0.0}, {40.0, 0.0}, {40.0, 40.0}, {8.0, 40.0}};
+
+  // 1) F1: L-shaped through-slot (SW 2026: dVol=14810.75)
+  {
+    BRepBuilderAPI_MakePolygon aLPoly;
+    aLPoly.Add(gp_Pnt(16.0, -32.0, 12.0));
+    aLPoly.Add(gp_Pnt(30.0, -32.0, 12.0));
+    aLPoly.Add(gp_Pnt(30.0, -32.0, 18.0));
+    aLPoly.Add(gp_Pnt(22.0, -32.0, 18.0));
+    aLPoly.Add(gp_Pnt(22.0, -32.0, 28.0));
+    aLPoly.Add(gp_Pnt(16.0, -32.0, 28.0));
+    aLPoly.Close();
+    const TopoDS_Shape aLSlot =
+      BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aLPoly.Wire()).Face(), gp_Vec(0.0, 40.0, 0.0)).Shape();
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpine, aLSlot);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(45.0, aSpine);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 14810.75, 0.25);
+  }
+
+  // 2) F2: Stepped counterbore through-hole (R_out=6.5 depth=6 + R_in=3.5 thru; SW 2026: dVol=15096.08)
+  {
+    const TopoDS_Shape aCOut =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, -6.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 6.5, 6.0).Shape();
+    const TopoDS_Shape aCIn =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, -32.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 3.5, 40.0).Shape();
+    BRepAlgoAPI_Fuse   aCbore(aCOut, aCIn);
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase =
+      buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpine, aCbore.Shape());
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(45.0, aSpine);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 15096.08, 0.25);
+  }
+
+  // 3) F6: Tall protruding cylindrical boss (R=5, H=20): KeepT=15509.78, KeepF=14522.28
+  {
+    TopoDS_Edge        aSpineUnused;
+    const TopoDS_Shape aClean = buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpineUnused);
+    const TopoDS_Shape aBoss =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, 0.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 5.0, 20.0).Shape();
+    BRepAlgoAPI_Fuse   aFuse(aClean, aBoss);
+    const TopoDS_Shape aBase = aFuse.Shape();
+    TopoDS_Edge        aSpine;
+    for (TopExp_Explorer aEx(aBase, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aEx.Current());
+      TopoDS_Vertex      aV1, aV2;
+      TopExp::Vertices(aE, aV1, aV2);
+      const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+      const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+      if (std::abs(aP1.Y()) < 1.e-3 && std::abs(aP2.Y()) < 1.e-3 && std::abs(aP1.Z()) < 1.e-3
+          && std::abs(aP2.Z()) < 1.e-3 && std::abs(std::min(aP1.X(), aP2.X())) < 1.e-3
+          && std::abs(std::max(aP1.X(), aP2.X()) - 40.0) < 1.e-3)
+      {
+        aSpine = aE;
+        break;
+      }
+    }
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP, aResKeepP, aResAbsP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFilKeep(aBase);
+    aFilKeep.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilKeep.SetKeepFeatures(true);
+    aFilKeep.Add(45.0, aSpine);
+    aFilKeep.Build();
+    ASSERT_TRUE(aFilKeep.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKeep.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKeep.Shape()));
+    BRepGProp::VolumeProperties(aFilKeep.Shape(), aResKeepP);
+    EXPECT_NEAR(aResKeepP.Mass() - aBaseP.Mass(), 15509.78, 0.25);
+
+    BRepFilletAPI_MakeFillet aFilAbs(aBase);
+    aFilAbs.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFilAbs.SetKeepFeatures(false);
+    aFilAbs.Add(45.0, aSpine);
+    aFilAbs.Build();
+    ASSERT_TRUE(aFilAbs.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilAbs.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilAbs.Shape()));
+    BRepGProp::VolumeProperties(aFilAbs.Shape(), aResAbsP);
+    EXPECT_NEAR(aResAbsP.Mass() - aBaseP.Mass(), 14522.28, 0.25);
+  }
+
+  // 4) F8: Tall protruding rectangular boss (10x10, H=18; SW 2026: dVol=15346.34)
+  {
+    TopoDS_Edge        aSpineUnused;
+    const TopoDS_Shape aClean = buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpineUnused);
+    const TopoDS_Shape aBoss  = BRepPrimAPI_MakeBox(gp_Pnt(18.0, 0.0, 15.0), 10.0, 18.0, 10.0).Shape();
+    BRepAlgoAPI_Fuse   aFuse(aClean, aBoss);
+    const TopoDS_Shape aBase = aFuse.Shape();
+    TopoDS_Edge        aSpine;
+    for (TopExp_Explorer aEx(aBase, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aEx.Current());
+      TopoDS_Vertex      aV1, aV2;
+      TopExp::Vertices(aE, aV1, aV2);
+      const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+      const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+      if (std::abs(aP1.Y()) < 1.e-3 && std::abs(aP2.Y()) < 1.e-3 && std::abs(aP1.Z()) < 1.e-3
+          && std::abs(aP2.Z()) < 1.e-3 && std::abs(std::min(aP1.X(), aP2.X())) < 1.e-3
+          && std::abs(std::max(aP1.X(), aP2.X()) - 40.0) < 1.e-3)
+      {
+        aSpine = aE;
+        break;
+      }
+    }
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(45.0, aSpine);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 15346.34, 0.25);
+  }
+
+  // 5) F9: Hollow protruding boss with coaxial through-hole (R_out=6, H=20, R_in=3; SW 2026: dVol=15247.02)
+  {
+    TopoDS_Edge        aSpineUnused;
+    const TopoDS_Shape aClean = buildSlantedBossOnSlab(aSlanted, -26.0, 0.0, -20.0, 60.0, 0.0, 40.0, aSpineUnused);
+    const TopoDS_Shape aBoss =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, 0.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 6.0, 20.0).Shape();
+    const TopoDS_Shape aHole =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(23.0, -32.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 3.0, 60.0).Shape();
+    BRepAlgoAPI_Fuse   aFuse(aClean, aBoss);
+    BRepAlgoAPI_Cut    aCut(aFuse.Shape(), aHole);
+    const TopoDS_Shape aBase = aCut.Shape();
+    TopoDS_Edge        aSpine;
+    for (TopExp_Explorer aEx(aBase, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aEx.Current());
+      TopoDS_Vertex      aV1, aV2;
+      TopExp::Vertices(aE, aV1, aV2);
+      const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+      const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+      if (std::abs(aP1.Y()) < 1.e-3 && std::abs(aP2.Y()) < 1.e-3 && std::abs(aP1.Z()) < 1.e-3
+          && std::abs(aP2.Z()) < 1.e-3 && std::abs(std::min(aP1.X(), aP2.X())) < 1.e-3
+          && std::abs(std::max(aP1.X(), aP2.X()) - 40.0) < 1.e-3)
+      {
+        aSpine = aE;
+        break;
+      }
+    }
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(45.0, aSpine);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 15247.02, 0.25);
+  }
+}
+

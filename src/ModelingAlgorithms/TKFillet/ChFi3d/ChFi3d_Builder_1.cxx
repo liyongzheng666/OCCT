@@ -386,6 +386,19 @@ ChFi3d_Builder::ChFi3d_Builder(const TopoDS_Shape& S, const double Ta)
       setCliffSelectPolicy(ChFi3d_CliffSelectMidpoint);
     }
   }
+  if (const char* aKeepEnv = std::getenv("OCCT_FILLET_KEEP_FEATURES"))
+  {
+    if (std::strcmp(aKeepEnv, "0") == 0 || std::strcmp(aKeepEnv, "false") == 0
+        || std::strcmp(aKeepEnv, "FALSE") == 0)
+    {
+      setKeepFeatures(false);
+    }
+    else if (std::strcmp(aKeepEnv, "1") == 0 || std::strcmp(aKeepEnv, "true") == 0
+             || std::strcmp(aKeepEnv, "TRUE") == 0)
+    {
+      setKeepFeatures(true);
+    }
+  }
 }
 
 //=================================================================================================

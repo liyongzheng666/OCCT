@@ -73,6 +73,12 @@ public:
   //! Returns the current multi-candidate cliff-edge selection policy.
   Standard_EXPORT ChFi3d_CliffSelectPolicy GetCliffSelectPolicy() const;
 
+  //! Sets whether covered inner holes/slots on support faces are preserved through the fillet.
+  Standard_EXPORT void SetKeepFeatures(const bool theKeep);
+
+  //! Returns whether covered inner holes/slots on support faces are preserved through the fillet.
+  Standard_EXPORT bool GetKeepFeatures() const;
+
   //! Adds an explicit cliff edge for contour <IC>.
   Standard_EXPORT void AddCliffEdge(const int IC, const TopoDS_Edge& E);
 

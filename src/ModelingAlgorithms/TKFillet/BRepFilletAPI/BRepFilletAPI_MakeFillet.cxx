@@ -78,6 +78,20 @@ ChFi3d_CliffSelectPolicy BRepFilletAPI_MakeFillet::GetCliffSelectPolicy() const
 
 //=================================================================================================
 
+void BRepFilletAPI_MakeFillet::SetKeepFeatures(const bool theKeep)
+{
+  myBuilder.SetKeepFeatures(theKeep);
+}
+
+//=================================================================================================
+
+bool BRepFilletAPI_MakeFillet::GetKeepFeatures() const
+{
+  return myBuilder.GetKeepFeatures();
+}
+
+//=================================================================================================
+
 ChFi3d_OverflowMode BRepFilletAPI_MakeFillet::GetOverflowMode() const
 {
   return myBuilder.GetOverflowMode();
@@ -494,6 +508,15 @@ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeFillet::Generated(const 
 const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeFillet::Modified(const TopoDS_Shape& F)
 {
   myGenerated.Clear();
+  if (myBuilder.hasPostHistory())
+  {
+    const NCollection_List<TopoDS_Shape>& aL = myBuilder.postModified(F);
+    for (NCollection_List<TopoDS_Shape>::Iterator aIt(aL); aIt.More(); aIt.Next())
+    {
+      myGenerated.Append(aIt.Value());
+    }
+    return myGenerated;
+  }
 
   if (myBuilder.Builder()->IsSplit(F, TopAbs_OUT))
   {
@@ -526,6 +549,10 @@ const NCollection_List<TopoDS_Shape>& BRepFilletAPI_MakeFillet::Modified(const T
 
 bool BRepFilletAPI_MakeFillet::IsDeleted(const TopoDS_Shape& F)
 {
+  if (myBuilder.hasPostHistory())
+  {
+    return myBuilder.postIsDeleted(F);
+  }
   return !(myMap.Contains(F) || myBuilder.Builder()->IsSplit(F, TopAbs_OUT)
            || myBuilder.Builder()->IsSplit(F, TopAbs_IN)
            || myBuilder.Builder()->IsSplit(F, TopAbs_ON));

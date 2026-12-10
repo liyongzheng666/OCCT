@@ -20,9 +20,11 @@
 #include <BRepLib.hxx>
 #include <mutex>
 #include <unordered_map>
+#include <BRepTools_History.hxx>
 #include <BRepTopAdaptor_TopolTool.hxx>
 #include <ChFi3d_Builder.hxx>
 #include <ChFi3d_Builder_0.hxx>
+#include <ChFi3d_InnerHoleHandler.hxx>
 #include <ChFiDS_CommonPoint.hxx>
 #include <ChFiDS_SurfData.hxx>
 #include <NCollection_Sequence.hxx>
@@ -143,8 +145,12 @@ namespace
 {
 struct ChFi3d_CliffBuilderState
 {
-  ChFi3d_CliffSelectPolicy                   Policy = ChFi3d_CliffSelectMidpoint;
+  ChFi3d_CliffSelectPolicy                   Policy          = ChFi3d_CliffSelectMidpoint;
+  bool                                       KeepFeatures       = true;
+  bool                                       InInnerHolePass    = false;
   NCollection_DataMap<int, ChFi3d_CliffPlan> Plans;
+  occ::handle<BRepTools_History>             PostHistory;
+  NCollection_List<TopoDS_Shape>             PostModifiedBuf;
 };
 
 std::mutex& cliffStateMutex()
@@ -171,6 +177,76 @@ void ChFi3d_Builder::setCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePoli
 {
   std::lock_guard<std::mutex> aLock(cliffStateMutex());
   cliffStateMap()[this].Policy = thePolicy;
+}
+
+bool ChFi3d_Builder::keepFeatures() const
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  const auto                  aIt = cliffStateMap().find(this);
+  return (aIt != cliffStateMap().end()) ? aIt->second.KeepFeatures : true;
+}
+
+void ChFi3d_Builder::setKeepFeatures(const bool theKeep)
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  cliffStateMap()[this].KeepFeatures = theKeep;
+}
+
+bool ChFi3d_Builder::inInnerHolePass() const
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  const auto                  aIt = cliffStateMap().find(this);
+  return (aIt != cliffStateMap().end()) ? aIt->second.InInnerHolePass : false;
+}
+
+void ChFi3d_Builder::setInInnerHolePass(const bool theFlag)
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  cliffStateMap()[this].InInnerHolePass = theFlag;
+}
+
+occ::handle<BRepTools_History> ChFi3d_Builder::postHistory() const
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  const auto                  aIt = cliffStateMap().find(this);
+  return (aIt != cliffStateMap().end()) ? aIt->second.PostHistory : occ::handle<BRepTools_History>();
+}
+
+void ChFi3d_Builder::setPostHistory(const occ::handle<BRepTools_History>& theHist)
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  cliffStateMap()[this].PostHistory = theHist;
+}
+
+bool ChFi3d_Builder::hasPostHistory() const
+{
+  return !postHistory().IsNull();
+}
+
+const NCollection_List<TopoDS_Shape>& ChFi3d_Builder::postModified(const TopoDS_Shape& theS)
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  ChFi3d_CliffBuilderState&   aSt = cliffStateMap()[this];
+  aSt.PostModifiedBuf.Clear();
+  if (!aSt.PostHistory.IsNull() && !theS.IsNull() && BRepTools_History::IsSupportedType(theS))
+  {
+    const NCollection_List<TopoDS_Shape>& aL = aSt.PostHistory->Modified(theS);
+    for (NCollection_List<TopoDS_Shape>::Iterator aIt(aL); aIt.More(); aIt.Next())
+    {
+      aSt.PostModifiedBuf.Append(aIt.Value());
+    }
+  }
+  return aSt.PostModifiedBuf;
+}
+
+bool ChFi3d_Builder::postIsDeleted(const TopoDS_Shape& theS) const
+{
+  const occ::handle<BRepTools_History> aHist = postHistory();
+  if (aHist.IsNull() || theS.IsNull() || !BRepTools_History::IsSupportedType(theS))
+  {
+    return false;
+  }
+  return aHist->IsRemoved(theS);
 }
 
 NCollection_DataMap<int, ChFi3d_CliffPlan>& ChFi3d_Builder::cliffPlans()
@@ -281,6 +357,13 @@ void ChFi3d_Builder::Compute()
 
   Reset();
   cliffPlans().Clear();
+  if (!inInnerHolePass() && myOverflowMode != ChFi3d_OverflowNone)
+  {
+    if (ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(*this))
+    {
+      return;
+    }
+  }
   myDS                             = new TopOpeBRepDS_HDataStructure();
   TopOpeBRepDS_DataStructure& DStr = myDS->ChangeDS();
   done                             = true;
@@ -982,6 +1065,7 @@ void ChFi3d_Builder::Reset()
   myEVIMap.Clear();
   badstripes.Clear();
   badvertices.Clear();
+  setPostHistory(occ::handle<BRepTools_History>());
 
   NCollection_List<occ::handle<ChFiDS_Stripe>>::Iterator itel;
   for (itel.Initialize(myListStripe); itel.More();)
@@ -1009,6 +1093,16 @@ const NCollection_List<TopoDS_Shape>& ChFi3d_Builder::Generated(const TopoDS_Sha
   }
   if (EouV.ShapeType() != TopAbs_EDGE && EouV.ShapeType() != TopAbs_VERTEX)
   {
+    return myGenerated;
+  }
+  const occ::handle<BRepTools_History> aPostHist = postHistory();
+  if (!aPostHist.IsNull())
+  {
+    const NCollection_List<TopoDS_Shape>& aL = aPostHist->Generated(EouV);
+    for (NCollection_List<TopoDS_Shape>::Iterator aIt(aL); aIt.More(); aIt.Next())
+    {
+      myGenerated.Append(aIt.Value());
+    }
     return myGenerated;
   }
   if (myEVIMap.IsBound(EouV))
