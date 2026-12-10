@@ -357,7 +357,7 @@ void ChFi3d_Builder::Compute()
 
   Reset();
   cliffPlans().Clear();
-  if (!inInnerHolePass() && myOverflowMode != ChFi3d_OverflowNone)
+  if (!inInnerHolePass())
   {
     if (ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(*this))
     {

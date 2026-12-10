@@ -3056,3 +3056,266 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffInnerFeatures_ArbitraryCavitiesAndRaised
   }
 }
 
+TEST(BRepFilletAPI_MakeFilletTest, StandardFillet_ConvexConcaveCurvedAndVarRad)
+{
+  auto countFaces = [](const TopoDS_Shape& theS) -> int {
+    int aN = 0;
+    for (TopExp_Explorer aEx(theS, TopAbs_FACE); aEx.More(); aEx.Next())
+    {
+      ++aN;
+    }
+    return aN;
+  };
+
+  auto findLineEdge = [](const TopoDS_Shape& theS, const gp_Pnt& theP0, const gp_Pnt& theP1) {
+    for (TopExp_Explorer aEx(theS, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aEx.Current());
+      TopoDS_Vertex      aV1, aV2;
+      TopExp::Vertices(aE, aV1, aV2);
+      if (aV1.IsNull() || aV2.IsNull())
+      {
+        continue;
+      }
+      const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+      const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+      if ((aP1.Distance(theP0) < 1.e-3 && aP2.Distance(theP1) < 1.e-3)
+          || (aP1.Distance(theP1) < 1.e-3 && aP2.Distance(theP0) < 1.e-3))
+      {
+        return aE;
+      }
+    }
+    return TopoDS_Edge();
+  };
+
+  auto findCircleEdge = [](const TopoDS_Shape& theS, const double theZ, const double theR) {
+    for (TopExp_Explorer aEx(theS, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aEx.Current());
+      BRepAdaptor_Curve  aBC(aE);
+      if (aBC.GetType() == GeomAbs_Circle)
+      {
+        const gp_Circ aC = aBC.Circle();
+        if (std::abs(aC.Location().Z() - theZ) < 1.e-3 && std::abs(aC.Radius() - theR) < 1.e-3)
+        {
+          return aE;
+        }
+      }
+    }
+    return TopoDS_Edge();
+  };
+
+  // 1) Convex box + fully covered thru hole (1b): KeepT passes (dVol=-3314.10, F=8), KeepF refuses
+  {
+    const TopoDS_Shape aBox  = BRepPrimAPI_MakeBox(50.0, 50.0, 30.0).Shape();
+    const TopoDS_Shape aHole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(25.0, 8.0, -5.0), gp::DZ()), 4.0, 40.0).Shape();
+    BRepAlgoAPI_Cut    aCut(aBox, aHole);
+    ASSERT_TRUE(aCut.IsDone());
+    const TopoDS_Shape aBase = aCut.Shape();
+    const TopoDS_Edge  aSp   = findLineEdge(aBase, gp_Pnt(0.0, 0.0, 30.0), gp_Pnt(50.0, 0.0, 30.0));
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFilKT(aBase);
+    aFilKT.SetOverflowMode(ChFi3d_OverflowNone);
+    aFilKT.SetKeepFeatures(true);
+    aFilKT.Add(18.0, aSp);
+    aFilKT.Build();
+    ASSERT_TRUE(aFilKT.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKT.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKT.Shape()));
+    EXPECT_EQ(countFaces(aFilKT.Shape()), 8);
+    BRepGProp::VolumeProperties(aFilKT.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), -3314.10, 0.25);
+
+    BRepFilletAPI_MakeFillet aFilKF(aBase);
+    aFilKF.SetOverflowMode(ChFi3d_OverflowNone);
+    aFilKF.SetKeepFeatures(false);
+    aFilKF.Add(18.0, aSp);
+    aFilKF.Build();
+    EXPECT_FALSE(aFilKF.IsDone());
+    EXPECT_EQ(aFilKF.StripeStatus(1), ChFiDS_RadiusTooLarge);
+  }
+
+  // 2) Convex box + fully covered blind hole (1c): KeepT keeps bottom (F=9), KeepF absorbs (F=7)
+  {
+    const TopoDS_Shape aBox  = BRepPrimAPI_MakeBox(50.0, 50.0, 30.0).Shape();
+    const TopoDS_Shape aHole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(25.0, 8.0, 26.0), gp::DZ()), 4.0, 9.0).Shape();
+    BRepAlgoAPI_Cut    aCut(aBox, aHole);
+    ASSERT_TRUE(aCut.IsDone());
+    const TopoDS_Shape aBase = aCut.Shape();
+    const TopoDS_Edge  aSp   = findLineEdge(aBase, gp_Pnt(0.0, 0.0, 30.0), gp_Pnt(50.0, 0.0, 30.0));
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResKTP, aResKFP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFilKT(aBase);
+    aFilKT.SetOverflowMode(ChFi3d_OverflowNone);
+    aFilKT.SetKeepFeatures(true);
+    aFilKT.Add(18.0, aSp);
+    aFilKT.Build();
+    ASSERT_TRUE(aFilKT.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKT.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKT.Shape()));
+    EXPECT_EQ(countFaces(aFilKT.Shape()), 9);
+    BRepGProp::VolumeProperties(aFilKT.Shape(), aResKTP);
+    EXPECT_NEAR(aResKTP.Mass() - aBaseP.Mass(), -3329.15, 0.25);
+
+    BRepFilletAPI_MakeFillet aFilKF(aBase);
+    aFilKF.SetOverflowMode(ChFi3d_OverflowNone);
+    aFilKF.SetKeepFeatures(false);
+    aFilKF.Add(18.0, aSp);
+    aFilKF.Build();
+    ASSERT_TRUE(aFilKF.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKF.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKF.Shape()));
+    EXPECT_EQ(countFaces(aFilKF.Shape()), 7);
+    BRepGProp::VolumeProperties(aFilKF.Shape(), aResKFP);
+    EXPECT_NEAR(aResKFP.Mass() - aBaseP.Mass(), -3275.49, 0.25);
+  }
+
+  // 3) Convex box + fully covered raised boss (1e): KeepT extends downward (F=9), KeepF absorbs (F=7)
+  {
+    const TopoDS_Shape aBox  = BRepPrimAPI_MakeBox(50.0, 50.0, 30.0).Shape();
+    const TopoDS_Shape aBoss = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(25.0, 8.0, 30.0), gp::DZ()), 4.0, 15.0).Shape();
+    BRepAlgoAPI_Fuse   aFuse(aBox, aBoss);
+    ASSERT_TRUE(aFuse.IsDone());
+    const TopoDS_Shape aBase = aFuse.Shape();
+    const TopoDS_Edge  aSp   = findLineEdge(aBase, gp_Pnt(0.0, 0.0, 30.0), gp_Pnt(50.0, 0.0, 30.0));
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResKTP, aResKFP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFilKT(aBase);
+    aFilKT.SetOverflowMode(ChFi3d_OverflowNone);
+    aFilKT.SetKeepFeatures(true);
+    aFilKT.Add(18.0, aSp);
+    aFilKT.Build();
+    ASSERT_TRUE(aFilKT.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKT.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKT.Shape()));
+    EXPECT_EQ(countFaces(aFilKT.Shape()), 9);
+    BRepGProp::VolumeProperties(aFilKT.Shape(), aResKTP);
+    EXPECT_NEAR(aResKTP.Mass() - aBaseP.Mass(), -3313.97, 0.25);
+
+    BRepFilletAPI_MakeFillet aFilKF(aBase);
+    aFilKF.SetOverflowMode(ChFi3d_OverflowNone);
+    aFilKF.SetKeepFeatures(false);
+    aFilKF.Add(18.0, aSp);
+    aFilKF.Build();
+    ASSERT_TRUE(aFilKF.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFilKF.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFilKF.Shape()));
+    EXPECT_EQ(countFaces(aFilKF.Shape()), 7);
+    BRepGProp::VolumeProperties(aFilKF.Shape(), aResKFP);
+    EXPECT_NEAR(aResKFP.Mass() - aBaseP.Mass(), -4230.53, 0.25);
+  }
+
+  // 4) Standard concave L-bracket + thru hole (2b, OverflowNone): dVol=+6447.06, F=10
+  {
+    const TopoDS_Shape aSlab = BRepPrimAPI_MakeBox(50.0, 50.0, 10.0).Shape();
+    const TopoDS_Shape aWall = BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 10.0), 50.0, 15.0, 40.0).Shape();
+    BRepAlgoAPI_Fuse   aFuse(aSlab, aWall);
+    ShapeUpgrade_UnifySameDomain aUni(aFuse.Shape(), true, true, false);
+    aUni.Build();
+    const TopoDS_Shape aHole =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(25.0, -5.0, 20.0), gp::DY()), 4.0, 30.0).Shape();
+    BRepAlgoAPI_Cut    aCut(aUni.Shape(), aHole);
+    ASSERT_TRUE(aCut.IsDone());
+    const TopoDS_Shape aBase = aCut.Shape();
+    const TopoDS_Edge  aSp   = findLineEdge(aBase, gp_Pnt(0.0, 15.0, 10.0), gp_Pnt(50.0, 15.0, 10.0));
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowNone);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(25.0, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    EXPECT_EQ(countFaces(aFil.Shape()), 10);
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 6447.06, 0.25);
+  }
+
+  // 5) Curved convex cylinder cap + thru hole (3a): dVol=-3722.07, F=5
+  {
+    const TopoDS_Shape aCyl  = BRepPrimAPI_MakeCylinder(30.0, 25.0).Shape();
+    const TopoDS_Shape aHole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(22.0, 0.0, -5.0), gp::DZ()), 4.0, 35.0).Shape();
+    BRepAlgoAPI_Cut    aCut(aCyl, aHole);
+    ASSERT_TRUE(aCut.IsDone());
+    const TopoDS_Shape aBase = aCut.Shape();
+    const TopoDS_Edge  aSp   = findCircleEdge(aBase, 25.0, 30.0);
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowNone);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(10.0, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    EXPECT_EQ(countFaces(aFil.Shape()), 5);
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), -3722.07, 0.25);
+  }
+
+  // 6) Curved concave flange-hub + raised boss (3d): dVol=+4311.51, F=8
+  {
+    const TopoDS_Shape aFlange = BRepPrimAPI_MakeCylinder(40.0, 10.0).Shape();
+    const TopoDS_Shape aHub    = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0.0, 0.0, 10.0), gp::DZ()), 20.0, 30.0).Shape();
+    const TopoDS_Shape aBoss   = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(26.0, 0.0, 10.0), gp::DZ()), 4.0, 15.0).Shape();
+    BRepAlgoAPI_Fuse   aFuse1(aFlange, aHub);
+    BRepAlgoAPI_Fuse   aFuse2(aFuse1.Shape(), aBoss);
+    ASSERT_TRUE(aFuse2.IsDone());
+    const TopoDS_Shape aBase = aFuse2.Shape();
+    const TopoDS_Edge  aSp   = findCircleEdge(aBase, 10.0, 20.0);
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowNone);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(12.0, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    EXPECT_EQ(countFaces(aFil.Shape()), 8);
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 4311.51, 0.25);
+  }
+
+  // 7) Variable-radius fillet (R1=8 -> R2=18) across a top-face thru hole (4e)
+  {
+    const TopoDS_Shape aBox  = BRepPrimAPI_MakeBox(50.0, 50.0, 30.0).Shape();
+    const TopoDS_Shape aHole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(25.0, 10.0, -5.0), gp::DZ()), 4.0, 40.0).Shape();
+    BRepAlgoAPI_Cut    aCut(aBox, aHole);
+    ASSERT_TRUE(aCut.IsDone());
+    const TopoDS_Shape aBase = aCut.Shape();
+    const TopoDS_Edge  aSp   = findLineEdge(aBase, gp_Pnt(0.0, 0.0, 30.0), gp_Pnt(50.0, 0.0, 30.0));
+    ASSERT_FALSE(aSp.IsNull());
+
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowNone);
+    aFil.SetKeepFeatures(true);
+    aFil.Add(8.0, 18.0, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+    EXPECT_EQ(countFaces(aFil.Shape()), 8);
+  }
+}
+

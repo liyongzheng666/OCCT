@@ -26,6 +26,7 @@
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepGProp_Face.hxx>
 #include <BRepLib.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -136,6 +137,8 @@ struct InnerFeatureInfo
   bool                        HasDrillTipCone    = false;
   bool                        IsFullyCovered     = false;
   bool                        IsPartiallyCovered = false;
+  bool                        TouchesConcave     = false;
+  bool                        TouchesConvex      = false;
   gp_Dir                      DirExt;       //!< Extension direction pointing OUT of SupportFace (+NOut side)
   gp_Pnt                      AxisOrigin;   //!< Origin for axial coordinate t along DirExt
   double                      TSupRef  = 0.0; //!< t of SupportFace intersection along DirExt
@@ -187,6 +190,48 @@ gp_Dir computePlanarSolidNormal(const gp_Pln& thePln, const TopoDS_Face& theFace
     aN.Reverse();
   }
   return aN;
+}
+
+//! Computes outward solid normal of a general face at the midpoint of <theEdge>.
+bool computeFaceSolidNormalAtEdgeMid(const TopoDS_Edge& theEdge,
+                                     const TopoDS_Face& theFace,
+                                     gp_Dir&            theNormal)
+{
+  TopoDS_Face aFaceFwd = theFace;
+  aFaceFwd.Orientation(TopAbs_FORWARD);
+
+  TopoDS_Edge aEdgeInFace;
+  for (TopExp_Explorer aEx(aFaceFwd, TopAbs_EDGE); aEx.More(); aEx.Next())
+  {
+    if (aEx.Current().IsSame(theEdge))
+    {
+      aEdgeInFace = TopoDS::Edge(aEx.Current());
+      break;
+    }
+  }
+  if (aEdgeInFace.IsNull())
+  {
+    return false;
+  }
+
+  double                    aF = 0.0, aL = 0.0;
+  occ::handle<Geom2d_Curve> aPC = BRep_Tool::CurveOnSurface(aEdgeInFace, aFaceFwd, aF, aL);
+  if (aPC.IsNull())
+  {
+    return false;
+  }
+
+  const gp_Pnt2d aP2d = aPC->Value(0.5 * (aF + aL));
+  gp_Pnt         aP;
+  gp_Vec         aV;
+  BRepGProp_Face aGProp(theFace);
+  aGProp.Normal(aP2d.X(), aP2d.Y(), aP, aV);
+  if (aV.SquareMagnitude() < Precision::SquareConfusion())
+  {
+    return false;
+  }
+  theNormal = gp_Dir(aV);
+  return true;
 }
 
 //! Computes an inward tangent vector on <theFace> at the midpoint of <theEdge>,
@@ -1754,6 +1799,9 @@ void computeCollisionFreeToolBounds(
 {
   double aTFilMax = theFeat.TSupRef;
   bool   aHitFil  = false;
+  const bool aConvexOnly = (!theFeat.TouchesConcave && theFeat.TouchesConvex);
+
+  if (!aConvexOnly)
   {
     IntCurvesFace_ShapeIntersector aFilInter;
     aFilInter.Load(theNewFilletFaces, Precision::Confusion());
@@ -1803,6 +1851,7 @@ void computeCollisionFreeToolBounds(
   aSolidInter.Load(theFilletShape, Precision::Confusion());
   for (const gp_Pnt& aP : theFeat.SamplePointsOnSup)
   {
+    if (!aConvexOnly)
     {
       aSolidInter.Perform(gp_Lin(aP, theFeat.DirExt), 1.e-3, 1.e6);
       if (aSolidInter.IsDone())
@@ -1840,13 +1889,21 @@ void computeCollisionFreeToolBounds(
     }
   }
 
-  double aFrontMargin = 3.0;
-  if (aTFrontObstacle < RealLast() * 0.5)
+  if (aConvexOnly)
   {
-    aFrontMargin = std::min(aFrontMargin, 0.5 * (aTFrontObstacle - aTFilMax));
+    // Convex fillet drops below SupportFace; only a tiny air overlap above SupportFace is needed.
+    theTFrontTool = theFeat.TSupRef + 0.5;
   }
-  aFrontMargin  = std::max(aFrontMargin, 0.2);
-  theTFrontTool = aTFilMax + aFrontMargin;
+  else
+  {
+    double aFrontMargin = 3.0;
+    if (aTFrontObstacle < RealLast() * 0.5)
+    {
+      aFrontMargin = std::min(aFrontMargin, 0.5 * (aTFrontObstacle - aTFilMax));
+    }
+    aFrontMargin  = std::max(aFrontMargin, 0.2);
+    theTFrontTool = aTFilMax + aFrontMargin;
+  }
 
   theBackMargin = 0.0;
   theTBackTool  = theFeat.TMin;
@@ -1893,6 +1950,43 @@ TopoDS_Shape buildCavityCutTool(
   {
     const gp_Pnt aBaseP = theFeat.AxisOrigin.Translated(aTBackTool * gp_Vec(theFeat.DirExt));
     gp_Ax2       aCylAx(aBaseP, theFeat.DirExt);
+    if (theFeat.TouchesConvex && theFeat.IsBlind)
+    {
+      // Place cylinder seam edge at the point of deepest convex fillet drop so a partial
+      // remaining blind hole wall is not split by the periodic seam edge.
+      double                         aMinFilT = RealLast();
+      gp_Pnt                         aDeepPt;
+      bool                           aFoundDeep = false;
+      IntCurvesFace_ShapeIntersector aDeepInter;
+      aDeepInter.Load(theNewFilletFaces, Precision::Confusion());
+      for (const gp_Pnt& aP : theFeat.SamplePointsOnSup)
+      {
+        aDeepInter.Perform(gp_Lin(aP, theFeat.DirExt.Reversed()), -1.e-3, 1.e6);
+        if (aDeepInter.IsDone())
+        {
+          for (int k = 1; k <= aDeepInter.NbPnt(); ++k)
+          {
+            const double aT =
+              gp_Vec(theFeat.AxisOrigin, aDeepInter.Pnt(k)).Dot(gp_Vec(theFeat.DirExt));
+            if (aT < aMinFilT)
+            {
+              aMinFilT   = aT;
+              aDeepPt    = aP;
+              aFoundDeep = true;
+            }
+          }
+        }
+      }
+      if (aFoundDeep)
+      {
+        gp_Vec aRadV(theFeat.AxisOrigin, aDeepPt);
+        aRadV -= aRadV.Dot(gp_Vec(theFeat.DirExt)) * gp_Vec(theFeat.DirExt);
+        if (aRadV.SquareMagnitude() > Precision::SquareConfusion())
+        {
+          aCylAx = gp_Ax2(aBaseP, theFeat.DirExt, gp_Dir(aRadV));
+        }
+      }
+    }
     TopoDS_Shape aCyl =
       BRepPrimAPI_MakeCylinder(aCylAx, theFeat.Radius, aLength).Shape();
     if (theFeat.HasDrillTipCone)
@@ -2054,6 +2148,173 @@ TopoDS_Shape buildCavityCutTool(
   return aFusedTool;
 }
 
+//! Extends a protrusion solid downward along -DirExt past a dropped convex fillet surface,
+//! clamped safely above any opposite bottom/back solid face.
+TopoDS_Shape buildConvexProtrusionSolid(
+  const InnerFeatureInfo&                                       theFeat,
+  const TopoDS_Shape&                                           theBossOrigSolid,
+  const ChFiDS_Map&                                             theEFMap,
+  const TopoDS_Shape&                                           theFilletShape,
+  const TopoDS_Compound&                                        theNewFilletFaces,
+  const NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher>& theNewFaceMap)
+{
+  if (theBossOrigSolid.IsNull())
+  {
+    return TopoDS_Shape();
+  }
+
+  // 1) Raycast along -DirExt against new fillet faces to find deepest convex drop aTFilMin.
+  double                         aTFilMin = theFeat.TSupRef;
+  bool                           aHitFil  = false;
+  IntCurvesFace_ShapeIntersector aFilInter;
+  aFilInter.Load(theNewFilletFaces, Precision::Confusion());
+  for (const gp_Pnt& aP : theFeat.SamplePointsOnSup)
+  {
+    aFilInter.Perform(gp_Lin(aP, theFeat.DirExt.Reversed()), -1.e-3, 1.e6);
+    if (aFilInter.IsDone())
+    {
+      for (int k = 1; k <= aFilInter.NbPnt(); ++k)
+      {
+        const double aT =
+          gp_Vec(theFeat.AxisOrigin, aFilInter.Pnt(k)).Dot(gp_Vec(theFeat.DirExt));
+        if (aT < aTFilMin)
+        {
+          aTFilMin = aT;
+          aHitFil  = true;
+        }
+      }
+    }
+  }
+  if (!aHitFil || (theFeat.TSupRef - aTFilMin) <= Precision::Confusion())
+  {
+    return theBossOrigSolid;
+  }
+
+  // 2) Raycast along -DirExt against non-fillet faces of theFilletShape to clamp above bottom wall.
+  double                         aTBackObstacle = RealFirst();
+  IntCurvesFace_ShapeIntersector aSolidInter;
+  aSolidInter.Load(theFilletShape, Precision::Confusion());
+  for (const gp_Pnt& aP : theFeat.SamplePointsOnSup)
+  {
+    aSolidInter.Perform(gp_Lin(aP, theFeat.DirExt.Reversed()), 1.e-3, 1.e6);
+    if (aSolidInter.IsDone())
+    {
+      for (int k = 1; k <= aSolidInter.NbPnt(); ++k)
+      {
+        if (theNewFaceMap.Contains(aSolidInter.Face(k)))
+        {
+          continue;
+        }
+        const double aT =
+          gp_Vec(theFeat.AxisOrigin, aSolidInter.Pnt(k)).Dot(gp_Vec(theFeat.DirExt));
+        if (aT < aTFilMin - 1.e-2)
+        {
+          aTBackObstacle = std::max(aTBackObstacle, aT);
+        }
+      }
+    }
+  }
+
+  double aDownMargin = 3.0;
+  if (aTBackObstacle > RealFirst() * 0.5)
+  {
+    const double aGap = aTFilMin - aTBackObstacle;
+    aDownMargin       = std::min(aDownMargin, 0.5 * aGap);
+    aDownMargin       = std::max(aDownMargin, std::min(0.2, 0.5 * aGap));
+  }
+  else
+  {
+    aDownMargin = std::max(aDownMargin, 0.2);
+  }
+  const double aTDownTool  = aTFilMin - aDownMargin;
+  const double aBossHeight = std::max(0.5, theFeat.TMax - theFeat.TSupRef);
+  const double aOverlap    = std::min(0.5, 0.2 * aBossHeight);
+  const double aTTopTool   = theFeat.TSupRef + aOverlap;
+  const double aExtLen     = aTTopTool - aTDownTool;
+  if (aExtLen <= Precision::Confusion())
+  {
+    return theBossOrigSolid;
+  }
+
+  // 3) Build downward extension solid using the classified wall geometry.
+  TopoDS_Shape aDownExt;
+  if (theFeat.ToolMode == ToolMode_SimpleCyl)
+  {
+    const gp_Pnt aBaseP = theFeat.AxisOrigin.Translated(aTDownTool * gp_Vec(theFeat.DirExt));
+    aDownExt =
+      BRepPrimAPI_MakeCylinder(gp_Ax2(aBaseP, theFeat.DirExt), theFeat.Radius, aExtLen).Shape();
+  }
+  else if (theFeat.ToolMode == ToolMode_SimpleCone)
+  {
+    double aTB = aTDownTool;
+    double aTF = aTTopTool;
+    double aRB = theFeat.Radius + aTB * theFeat.ConeTan;
+    double aRF = theFeat.Radius + aTF * theFeat.ConeTan;
+    if (aRB < 0.0)
+    {
+      if (std::abs(theFeat.ConeTan) > Precision::Confusion())
+      {
+        aTB = -theFeat.Radius / theFeat.ConeTan;
+      }
+      aRB = 0.0;
+    }
+    if (aRF < 0.0)
+    {
+      if (std::abs(theFeat.ConeTan) > Precision::Confusion())
+      {
+        aTF = -theFeat.Radius / theFeat.ConeTan;
+      }
+      aRF = 0.0;
+    }
+    if (aTF - aTB > Precision::Confusion()
+        && (aRB > Precision::Confusion() || aRF > Precision::Confusion()))
+    {
+      const gp_Pnt aBaseP = theFeat.AxisOrigin.Translated(aTB * gp_Vec(theFeat.DirExt));
+      aDownExt = BRepPrimAPI_MakeCone(gp_Ax2(aBaseP, theFeat.DirExt), aRB, aRF, aTF - aTB).Shape();
+    }
+  }
+  else if (theFeat.ToolMode == ToolMode_GeneralDraftedPlanarExt)
+  {
+    aDownExt =
+      buildDraftedPlanarFrustum(theFeat, theEFMap, aTDownTool - theFeat.TSupRef, aOverlap);
+  }
+
+  if (aDownExt.IsNull())
+  {
+    // ToolMode_SimplePrism, ToolMode_GeneralNormalFallback, or frustum pinch fallback
+    TopoDS_Face aFw = makeOrientedWireFace(theFeat.SupportPlane, theFeat.Wire);
+    if (aFw.IsNull())
+    {
+      return TopoDS_Shape();
+    }
+    gp_Trsf aTrsf;
+    aTrsf.SetTranslation((aTDownTool - theFeat.TSupRef) * gp_Vec(theFeat.DirExt));
+    TopoDS_Shape aFwShifted = BRepBuilderAPI_Transform(aFw, aTrsf, true).Shape();
+    aDownExt = BRepPrimAPI_MakePrism(aFwShifted, aExtLen * gp_Vec(theFeat.DirExt), true).Shape();
+  }
+
+  TopoDS_Shape aFusedBoss = fuseShapes(theBossOrigSolid, {aDownExt});
+  if (aFusedBoss.IsNull())
+  {
+    return TopoDS_Shape();
+  }
+  // Unify coplanar / coaxial faces on the boss tool itself (never on the final solid)
+  // so internal overlap seams at SupportPlane do not split boss walls in the final result.
+  try
+  {
+    ShapeUpgrade_UnifySameDomain aUni(aFusedBoss, true, true, false);
+    aUni.Build();
+    if (!aUni.Shape().IsNull() && BRepCheck_Analyzer(aUni.Shape()).IsValid())
+    {
+      return aUni.Shape();
+    }
+  }
+  catch (const Standard_Failure&)
+  {
+  }
+  return aFusedBoss;
+}
+
 //! Matches solid components from a compound/solid shape to a feature by minimum distance to
 //! the feature's sample points on SupportFace.
 TopoDS_Shape matchSolidComponent(const std::vector<TopoDS_Solid>& theSolids,
@@ -2194,7 +2455,7 @@ occ::handle<BRepTools_History> buildSubFilletHistory(const TopoDS_Shape& theClea
 bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilder)
 {
   ChFi3d_FilBuilder* aFilBuilder = dynamic_cast<ChFi3d_FilBuilder*>(&theBuilder);
-  if (aFilBuilder == nullptr || theBuilder.myOverflowMode == ChFi3d_OverflowNone)
+  if (aFilBuilder == nullptr)
   {
     return false;
   }
@@ -2263,7 +2524,7 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
       }
 
       const bool aIsPln[2] = {aHS1->GetType() == GeomAbs_Plane, aHS2->GetType() == GeomAbs_Plane};
-      if (!aIsPln[0] || !aIsPln[1])
+      if (!aIsPln[0] && !aIsPln[1])
       {
         continue;
       }
@@ -2293,11 +2554,7 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
         continue;
       }
 
-      if (!aFsp->IsConstant(ie))
-      {
-        continue;
-      }
-      const double aRad = aFsp->Radius(ie);
+      const double aRad = aFsp->IsConstant(ie) ? aFsp->Radius(ie) : aFsp->MaxRadFromSeqAndLaws();
       if (aRad <= theBuilder.tolapp3d)
       {
         continue;
@@ -2311,15 +2568,13 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
         continue;
       }
 
-      const TopoDS_Edge        aSpE        = aFsp->Edges(ie);
-      const BRepAdaptor_Curve& aSpineCurve = aFsp->CurrentElementarySpine(ie);
-      if (aSpineCurve.GetType() != GeomAbs_Line)
-      {
-        continue;
-      }
+      const TopoDS_Edge        aSpE         = aFsp->Edges(ie);
+      const BRepAdaptor_Curve& aSpineCurve  = aFsp->CurrentElementarySpine(ie);
+      const bool               aIsLineSpine = (aSpineCurve.GetType() == GeomAbs_Line);
 
       gp_Dir aAxis(1.0, 0.0, 0.0);
       gp_Pnt aPv(0.0, 0.0, 0.0);
+      if (aIsLineSpine)
       {
         gp_Pnt aPStart;
         gp_Vec aVStart;
@@ -2365,35 +2620,56 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
           continue;
         }
         const double aDotConc = aVInOther.Dot(gp_Vec(aNs));
-        if (aDotConc <= 1.e-3)
+        if (std::abs(aDotConc) <= 1.e-3)
         {
-          continue; // V2-4 scope: concave edges only
+          continue; // Tangent edge
+        }
+        const bool aIsConcave = (aDotConc > 1.e-3);
+
+        // Compute outward solid normal of the adjacent face to obtain local dihedral angle.
+        gp_Dir aNOther;
+        if (aIsPln[1 - s])
+        {
+          const gp_Pln aPlOther = (s == 0) ? aHS2->Plane() : aHS1->Plane();
+          aNOther               = computePlanarSolidNormal(aPlOther, aOtherF);
+        }
+        else if (!computeFaceSolidNormalAtEdgeMid(aSpE, aOtherF, aNOther))
+        {
+          continue;
         }
 
-        const gp_Pln aPlOther = (s == 0) ? aHS2->Plane() : aHS1->Plane();
-        const gp_Dir aNOther  = computePlanarSolidNormal(aPlOther, aOtherF);
-        const double aAng     = aNs.Angle(aNOther);
+        const double aAng = aNs.Angle(aNOther);
         if (aAng <= Precision::Angular() || aAng >= M_PI - Precision::Angular())
         {
           continue;
         }
         const double aDFree = aRad * std::tan(0.5 * aAng);
 
-        gp_Vec aVInS;
-        if (!computeInwardVecOnFace(aSpE, aFs, aVInS))
+        gp_Dir aVtS(1.0, 0.0, 0.0);
+        if (aIsLineSpine)
         {
-          continue;
-        }
-        gp_Dir aVtS = aAxis.Crossed(aNs);
-        if (aVtS.Dot(aVInS) < 0.0)
-        {
-          aVtS.Reverse();
+          gp_Vec aVInS;
+          if (!computeInwardVecOnFace(aSpE, aFs, aVInS))
+          {
+            continue;
+          }
+          aVtS = aAxis.Crossed(aNs);
+          if (aVtS.Dot(aVInS) < 0.0)
+          {
+            aVtS.Reverse();
+          }
         }
 
         const TopoDS_Wire aOuterWire = BRepTools::OuterWire(aFs);
-        double            aDReach    = aDFree;
-        double            aUMinBound = 0.0;
-        double            aUMaxBound = aSpineLen;
+        const bool        aUseCliff =
+          aIsConcave && aIsPln[0] && aIsPln[1] && aIsLineSpine
+          && (theBuilder.myOverflowMode != ChFi3d_OverflowNone);
+
+        double aDReach    = aDFree;
+        double aUMinBound = 0.0;
+        double aUMaxBound = aSpineLen;
+
+        if (aUseCliff)
         {
           if (!aCandPlanComputed)
           {
@@ -2467,33 +2743,63 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
           {
             return false;
           }
-          double aWUMin = RealLast(), aWUMax = RealFirst();
-          double aWDMin = RealLast();
-          for (const gp_Pnt& aPt : thePts)
+          if (aIsLineSpine)
           {
-            const gp_Vec aRel(aPv, aPt);
-            const double aU = aRel.Dot(gp_Vec(aAxis));
-            const double aD = aRel.Dot(gp_Vec(aVtS));
-            aWUMin          = std::min(aWUMin, aU);
-            aWUMax          = std::max(aWUMax, aU);
-            aWDMin          = std::min(aWDMin, aD);
-          }
-          if (aWDMin >= aDReach - aTol || aWUMax <= aUMinBound + aTol
-              || aWUMin >= aUMaxBound - aTol)
-          {
-            return false;
-          }
-          for (size_t pi = 0; pi < thePts.size(); ++pi)
-          {
-            const gp_Vec aRel(aPv, thePts[pi]);
-            const double aU = aRel.Dot(gp_Vec(aAxis));
-            const double aD = aRel.Dot(gp_Vec(aVtS));
-            if (aD <= aDReach + aTol && aU >= aUMinBound - aTol && aU <= aUMaxBound + aTol)
+            double aWUMin = RealLast(), aWUMax = RealFirst();
+            double aWDMin = RealLast();
+            for (const gp_Pnt& aPt : thePts)
             {
-              theCovFlags[pi] = true;
+              const gp_Vec aRel(aPv, aPt);
+              const double aU = aRel.Dot(gp_Vec(aAxis));
+              const double aD = aRel.Dot(gp_Vec(aVtS));
+              aWUMin          = std::min(aWUMin, aU);
+              aWUMax          = std::max(aWUMax, aU);
+              aWDMin          = std::min(aWDMin, aD);
             }
+            if (aWDMin >= aDReach - aTol || aWUMax <= aUMinBound + aTol
+                || aWUMin >= aUMaxBound - aTol)
+            {
+              return false;
+            }
+            for (size_t pi = 0; pi < thePts.size(); ++pi)
+            {
+              const gp_Vec aRel(aPv, thePts[pi]);
+              const double aU = aRel.Dot(gp_Vec(aAxis));
+              const double aD = aRel.Dot(gp_Vec(aVtS));
+              if (aD <= aDReach + aTol && aU >= aUMinBound - aTol && aU <= aUMaxBound + aTol)
+              {
+                theCovFlags[pi] = true;
+              }
+            }
+            return true;
           }
-          return true;
+          else
+          {
+            double              aDistMin = RealLast();
+            std::vector<double> aDists(thePts.size(), RealLast());
+            for (size_t pi = 0; pi < thePts.size(); ++pi)
+            {
+              BRepExtrema_DistShapeShape aDist(BRepBuilderAPI_MakeVertex(thePts[pi]).Vertex(),
+                                               aSpE);
+              if (aDist.IsDone())
+              {
+                aDists[pi] = aDist.Value();
+                aDistMin   = std::min(aDistMin, aDists[pi]);
+              }
+            }
+            if (aDistMin >= aDReach - aTol)
+            {
+              return false;
+            }
+            for (size_t pi = 0; pi < thePts.size(); ++pi)
+            {
+              if (aDists[pi] <= aDReach + aTol)
+              {
+                theCovFlags[pi] = true;
+              }
+            }
+            return true;
+          }
         };
 
         for (TopExp_Explorer aExW(aFs, TopAbs_WIRE); aExW.More(); aExW.Next())
@@ -2504,11 +2810,15 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
             continue;
           }
 
-          // If this wire was already registered by another spine edge, aggregate coverage.
+          // If this wire was already registered by another spine edge, aggregate flags & coverage.
           if (aWireToIdx.IsBound(aW))
           {
             const int aIdx = aWireToIdx.Find(aW);
-            evalEdgeIntrusion(aFeatCovPts[aIdx], aFeatPtCovered[aIdx]);
+            if (evalEdgeIntrusion(aFeatCovPts[aIdx], aFeatPtCovered[aIdx]))
+            {
+              aFeatures[aIdx].TouchesConcave |= aIsConcave;
+              aFeatures[aIdx].TouchesConvex |= !aIsConcave;
+            }
             continue;
           }
 
@@ -2619,6 +2929,8 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
           aInfo.SupportOutNormal = aNs;
           aInfo.Wire             = aW;
           aInfo.Role             = aAllConvex ? Role_Cavity : Role_Protrusion;
+          aInfo.TouchesConcave   = aIsConcave;
+          aInfo.TouchesConvex    = !aIsConcave;
           if (aInfo.Role == Role_Cavity)
           {
             analyzeCavity(theBuilder.myEFMap, aSpineEdgeMap, aInfo);
@@ -2824,15 +3136,59 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
         {
           return failCleanly();
         }
-        for (int ie = 1; ie <= aFsp->NbEdges(); ++ie)
+        occ::handle<ChFiDS_FilSpine> aSubSp = occ::down_cast<ChFiDS_FilSpine>(aSub.Value(aIC));
+        if (!aSubSp.IsNull() && !aFsp->ParAndRad().IsEmpty())
         {
-          const TopoDS_Edge aEc =
-            mapEdgeToClean(aFsp->Edges(ie), aHistRem, aCleanEdgeMap, aCleanShape);
-          if (aEc.IsNull() || !aFsp->IsConstant(ie))
+          aFsp->Load();
+          aSubSp->Load();
+          const double aOrigFirst = aFsp->FirstParameter();
+          const double aOrigLast  = aFsp->LastParameter();
+          const double aOrigLen   = aOrigLast - aOrigFirst;
+          const double aSubFirst  = aSubSp->FirstParameter();
+          const double aSubLast   = aSubSp->LastParameter();
+          const double aSubLen    = aSubLast - aSubFirst;
+          const gp_Pnt aOrigP0    = aFsp->Value(aOrigFirst);
+          const gp_Pnt aSubP0     = aSubSp->Value(aSubFirst);
+          const gp_Pnt aSubP1     = aSubSp->Value(aSubLast);
+          const bool   aReversed  = (aOrigP0.Distance(aSubP1) < aOrigP0.Distance(aSubP0));
+          const NCollection_Sequence<gp_XY>& aSeq = aFsp->ParAndRad();
+          for (int k = 1; k <= aSeq.Length(); ++k)
           {
-            return failCleanly();
+            const gp_XY& aPR = aSeq.Value(k);
+            double       aFrac =
+              (aOrigLen > Precision::PConfusion()) ? ((aPR.X() - aOrigFirst) / aOrigLen) : 0.0;
+            aFrac = std::max(0.0, std::min(1.0, aFrac));
+            if (aReversed)
+            {
+              aFrac = 1.0 - aFrac;
+            }
+            const double aWSub = aSubFirst + aFrac * aSubLen;
+            aSub.SetRadius(gp_XY(aWSub, aPR.Y()), aIC, 0);
           }
-          aSub.SetRadius(aFsp->Radius(ie), aIC, aEc);
+        }
+        else if (!aFsp->Laws().IsEmpty())
+        {
+          aSub.SetRadius(aFsp->Laws().First(), aIC, 1);
+        }
+        else
+        {
+          for (int ie = 1; ie <= aFsp->NbEdges(); ++ie)
+          {
+            const TopoDS_Edge aEc =
+              mapEdgeToClean(aFsp->Edges(ie), aHistRem, aCleanEdgeMap, aCleanShape);
+            if (aEc.IsNull())
+            {
+              return failCleanly();
+            }
+            if (aFsp->IsConstant(ie))
+            {
+              aSub.SetRadius(aFsp->Radius(ie), aIC, aEc);
+            }
+            else
+            {
+              aSub.SetRadius(aFsp->MaxRadFromSeqAndLaws(), aIC, aEc);
+            }
+          }
         }
       }
 
@@ -2915,6 +3271,19 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
       if (aBossSol.IsNull())
       {
         return failCleanly();
+      }
+      if (aF.TouchesConvex)
+      {
+        aBossSol = buildConvexProtrusionSolid(aF,
+                                              aBossSol,
+                                              theBuilder.myEFMap,
+                                              aFilletShape,
+                                              aNewFilletComp,
+                                              aNewFaceMap);
+        if (aBossSol.IsNull())
+        {
+          return failCleanly();
+        }
       }
       aFuseTools.Append(aBossSol);
     }

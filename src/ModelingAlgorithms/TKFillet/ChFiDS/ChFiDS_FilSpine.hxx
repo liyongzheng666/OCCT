@@ -93,6 +93,12 @@ public:
   //! returns the maximum radius if the fillet is non-constant
   Standard_EXPORT double MaxRadFromSeqAndLaws() const;
 
+  //! returns the sequence of (parameter, radius) pairs defining the evolution law
+  const NCollection_Sequence<gp_XY>& ParAndRad() const { return parandrad; }
+
+  //! returns the list of elementary evolution laws
+  const NCollection_List<occ::handle<Law_Function>>& Laws() const { return laws; }
+
   DEFINE_STANDARD_RTTIEXT(ChFiDS_FilSpine, ChFiDS_Spine)
 
 private:
