@@ -115,10 +115,14 @@ struct ChFi3d_EndBoundaryChain
   bool                                        IsCoplanarChain = true;  //!< True if all active AdjFaces share one geometric plane.
   bool                                        ReachesContact    = false; //!< True if chain reaches aDContact.
   bool                                        IsFullAtEnd       = false; //!< True when ReachesContact && !TopVtx.IsNull().
+  bool                                        HasConcaveSeg     = false; //!< True if any active segment is concave (!IsConvex).
+  bool                                        HasMixedConvexity = false; //!< True if active segments mix convex & concave.
+  bool                                        FitsInWallBounds  = true;  //!< True if concave end-wall bounds contain full fillet end-cap.
   double                                      ReachDist       = 0.0;
   double                                      UAtContact      = 0.0;   //!< Unclamped u at ReachDist (rel. to aPv).
   double                                      UMin            = 0.0;
   double                                      UMax            = 0.0;
+  double                                      OppUAtEnd       = 0.0;   //!< Opposite-face tangent rail u at end plane.
   int                                         ContactSegIdx   = 0;     //!< 1-based index of segment reaching/crossing ReachDist.
   TopoDS_Vertex                               TopVtx;                  //!< Existing vertex at (UAtContact, ReachDist), or null.
   NCollection_Sequence<ChFi3d_EndBoundarySeg> Segments;
@@ -134,6 +138,7 @@ struct ChFi3d_CliffPlan
   bool                                         HasSlantedEnd    = false; //!< Either end needs PerformCliffMultiFaceEndCorner.
   bool                                         HasEndTaper       = false; //!< CliffUFirst > tol or CliffULast < aSpineLen - tol.
   bool                                         HasEndFlare       = false; //!< CliffUFirst < -tol or CliffULast > aSpineLen + tol.
+  bool                                         NeedsShallowWedge = false; //!< True when shallow concave end-wall routes to Tier 2 wedge fuse.
   int                                          CliffSide         = 0;     //!< 1 or 2 when active.
   double                                       GoverningDist     = 0.0;
   double                                       CliffUFirst       = 0.0;   //!< Unclamped start v of cliff rail (rel. to aFirstPar).
@@ -141,8 +146,16 @@ struct ChFi3d_CliffPlan
   double                                       OppUFirst         = 0.0;   //!< Start v of opposite tangent rail (rel. to aFirstPar).
   double                                       OppULast          = 0.0;   //!< End v of opposite tangent rail (rel. to aFirstPar).
   gp_Pnt                                       CliffRefPoint;
+  gp_Pnt                                       CylCenter;
+  gp_Dir                                       CylAxis;
+  gp_Pnt                                       CylP1;
+  gp_Pnt                                       CylP2;
+  double                                       CylRadius         = 0.0;
+  double                                       SpineLen          = 0.0;
+  gp_Pnt                                       SpinePStart;
   TopoDS_Edge                                  GoverningEdge;
   TopoDS_Face                                  SupportFace;
+  TopoDS_Face                                  OppFace;
   TopoDS_Face                                  OuterFace;
   ChFi3d_CliffSelectPolicy                     Policy = ChFi3d_CliffSelectLengthAndDist;
   NCollection_Sequence<ChFi3d_CliffCandidate>  Candidates;

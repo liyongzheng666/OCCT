@@ -1417,6 +1417,16 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
   std::vector<TopoDS_Edge>   aSplitEdges(aN);          // indices 1..N-1
   std::vector<TopoDS_Vertex> aSplitBackV(aN);          // indices 1..N-1
   std::vector<gp_Dir>        aSplitDirs(aN);           // indices 1..N-1
+  std::vector<bool>          aIsConcaveCrease(aN, false); // indices 1..N-1
+
+  const TopoDS_Face aFSupCliff = TopoDS::Face(DStr.Shape(theFd->Index(aCliffSide)));
+  const gp_Pln      aPlSupCliff = BRepAdaptor_Surface(aFSupCliff, false).Plane();
+  gp_Dir            aNSupOut =
+    aPlSupCliff.Position().XDirection().Crossed(aPlSupCliff.Position().YDirection());
+  if (aFSupCliff.Orientation() == TopAbs_REVERSED)
+  {
+    aNSupOut.Reverse();
+  }
 
   // 1a. P[0] on OppSide tangent line intersecting Pl(F_0).
   const TopoDS_Face& aF0  = aChain.Segments.Value(1).AdjFace;
@@ -1555,7 +1565,9 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     const TopoDS_Vertex&         aVk      = aSegLow.EndVtx;
     const gp_Pnt                 aPVk     = BRep_Tool::Pnt(aVk);
 
+    const bool  aExpForward = !aSegLow.IsConvex;
     TopoDS_Edge aESplit;
+    TopoDS_Edge aESplitFallback;
     for (NCollection_List<TopoDS_Shape>::Iterator aItE(myVEMap(aVk)); aItE.More(); aItE.Next())
     {
       const TopoDS_Edge& aEc = TopoDS::Edge(aItE.Value());
@@ -1580,9 +1592,24 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
       }
       if (aHasLow && aHasHigh)
       {
-        aESplit = aEc;
-        break;
+        if (aESplitFallback.IsNull())
+        {
+          aESplitFallback = aEc;
+        }
+        TopoDS_Vertex aVaC, aVbC;
+        TopExp::Vertices(aEc, aVaC, aVbC);
+        const TopoDS_Vertex aVOth   = aVk.IsSame(aVaC) ? aVbC : aVaC;
+        const double        aDotFwd = gp_Vec(aPVk, BRep_Tool::Pnt(aVOth)).Dot(gp_Vec(aNSupOut));
+        if ((aExpForward && aDotFwd > 1.e-3) || (!aExpForward && aDotFwd < -1.e-3))
+        {
+          aESplit = aEc;
+          break;
+        }
       }
+    }
+    if (aESplit.IsNull())
+    {
+      aESplit = aESplitFallback;
     }
     if (aESplit.IsNull())
     {
@@ -1599,12 +1626,14 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     TopExp::Vertices(aESplit, aVa, aVb);
     const TopoDS_Vertex aVBack = aVk.IsSame(aVa) ? aVb : aVa;
     const gp_Pnt        aPBack = BRep_Tool::Pnt(aVBack);
-    const gp_Vec aVExt(aPBack, aPVk);
-    if (aVExt.Magnitude() <= Precision::Confusion())
+    const gp_Vec        aVFromVk(aPVk, aPBack);
+    const double        aEdgeLen = aVFromVk.Magnitude();
+    if (aEdgeLen <= Precision::Confusion())
     {
       throw Standard_Failure("PerformCliffMultiFaceEndCorner : degenerate crease edge");
     }
-    const gp_Dir aDirExt(aVExt);
+    const bool   aForwardCrease = (aVFromVk.Dot(gp_Vec(aNSupOut)) > 1.e-3);
+    const gp_Dir aDirExt        = aForwardCrease ? gp_Dir(aVFromVk) : gp_Dir(gp_Vec(aPBack, aPVk));
 
     IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirExt), IntAna_Quadric(aCylSurf->Cylinder()));
     if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
@@ -1620,6 +1649,10 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     {
       const double aT = aIntSp.ParamOnConic(r);
       if (aT <= tolapp3d)
+      {
+        continue;
+      }
+      if (aForwardCrease && aT >= aEdgeLen - tolapp3d)
       {
         continue;
       }
@@ -1652,6 +1685,7 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     aSplitEdges[k]      = aESplit;
     aSplitBackV[k]      = aVBack;
     aSplitDirs[k]       = aDirExt;
+    aIsConcaveCrease[k] = aForwardCrease;
     aPts[k]             = aBestP;
     aUVCyl[k]           = gp_Pnt2d(aBestUc, aBestVc);
     aIPs[k]             = DStr.AddPoint(TopOpeBRepDS_Point(aBestP, tolapp3d));
@@ -1840,6 +1874,46 @@ bool ChFi3d_Builder::PerformCliffMultiFaceEndCorner(const int                   
     const TopoDS_Edge   aESpFwd = TopoDS::Edge(aSplitEdges[k].Oriented(TopAbs_FORWARD));
     const TopoDS_Vertex aVk     = aSegLow.EndVtx;
     const TopoDS_Vertex aVBack  = aSplitBackV[k];
+
+    // V2-1 concave forward crease: trim [aVk .. P[k]], keeping exposed [P[k] .. aVBack].
+    if (aIsConcaveCrease[k])
+    {
+      BRepAdaptor_Curve aBcSpTrim(aESpFwd);
+      Extrema_ExtPC     aExtSp(aPts[k], aBcSpTrim);
+      if (!aExtSp.IsDone() || aExtSp.NbExt() == 0)
+      {
+        throw Standard_Failure("PerformCliffMultiFaceEndCorner : failed projecting Pk on concave crease");
+      }
+      int    aBestI = 1;
+      double aMinSq = aExtSp.SquareDistance(1);
+      for (int e = 2; e <= aExtSp.NbExt(); ++e)
+      {
+        if (aExtSp.SquareDistance(e) < aMinSq)
+        {
+          aMinSq = aExtSp.SquareDistance(e);
+          aBestI = e;
+        }
+      }
+      const double       aParPk = aExtSp.Point(aBestI).Parameter();
+      TopAbs_Orientation aOVk   = TopAbs_FORWARD;
+      for (TopExp_Explorer aExV(aESpFwd, TopAbs_VERTEX); aExV.More(); aExV.Next())
+      {
+        if (aVk.IsSame(aExV.Current()))
+        {
+          aOVk = aExV.Current().Orientation();
+          break;
+        }
+      }
+      const int aIESp = DStr.AddShape(aESpFwd);
+      DStr.ChangeShapeInterferences(aIESp).Append(
+        ChFi3d_FilVertexInDS(TopAbs::Reverse(aOVk),
+                             aIESp,
+                             DStr.AddShape(aVk),
+                             BRep_Tool::Parameter(aVk, aESpFwd)));
+      DStr.ChangeShapeInterferences(aIESp).Append(
+        ChFi3d_FilPointInDS(aOVk, aIESp, aIPs[k], aParPk, false));
+      continue;
+    }
 
     TopoDS_Face aFLowFwd  = aSegLow.AdjFace;
     TopoDS_Face         aFHighFwd = aSegHigh.AdjFace;

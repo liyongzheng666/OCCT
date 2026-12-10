@@ -24,6 +24,7 @@
 #include <Geom2d_Curve.hxx>
 #include <IntAna_IntConicQuad.hxx>
 #include <IntAna_QuadQuadGeo.hxx>
+#include <IntAna_Quadric.hxx>
 #include <NCollection_Map.hxx>
 #include <Precision.hxx>
 #include <TopExp.hxx>
@@ -32,6 +33,7 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
+#include <gp_Cylinder.hxx>
 
 #include <algorithm>
 #include <cmath>
@@ -359,13 +361,8 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
       break;
     }
 
-    // End-boundary analogue of Guardrail 2: interior of support face must lie on +u (First) or -u (Last).
-    if (aVIntoSup.Dot(aSignU * gp_Vec(theAxis)) <= 1.e-3)
-    {
-      break;
-    }
-
-    // V1 convexity classification: end-wall face must fold into the solid (convex receding wall).
+    // Convexity classification: record both convex receding walls and concave protruding walls
+    // (V2-1 relaxes the old 15 deg hard break; boundedness & grazing constraints are enforced in BuildPlan).
     bool aIsConvex = true;
     if (!aFOuter.IsNull())
     {
@@ -375,7 +372,9 @@ ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
         aIsConvex = (aVIntoOuter.Dot(gp_Vec(theNsolidS)) < -1.e-3);
       }
     }
-    if (!aIsConvex && aMaxKappa > THE_STEP_SIN_THRESHOLD)
+
+    // End-boundary analogue of Guardrail 2: interior of support face must lie on +u (First) or -u (Last).
+    if (aVIntoSup.Dot(aSignU * gp_Vec(theAxis)) <= 1.e-3)
     {
       break;
     }
@@ -506,6 +505,8 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
   double aUMax         = theSpineEndU;
   bool   aHasPosDu     = false;
   bool   aHasNegDu     = false;
+  bool   aAnyConvex    = false;
+  bool   aAnyConcave   = false;
   aOut.IsSlanted       = false;
   aOut.IsCoplanarChain = true;
 
@@ -514,6 +515,14 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
     const ChFi3d_EndBoundarySeg& aS = aOut.Segments.Value(i);
     aUMin                           = std::min(aUMin, std::min(aS.U0, aS.U1));
     aUMax                           = std::max(aUMax, std::max(aS.U0, aS.U1));
+    if (aS.IsConvex)
+    {
+      aAnyConvex = true;
+    }
+    else
+    {
+      aAnyConcave = true;
+    }
     if (std::abs(aS.U0 - theSpineEndU) > theSpanTol || std::abs(aS.U1 - theSpineEndU) > theSpanTol)
     {
       aOut.IsSlanted = true;
@@ -536,6 +545,9 @@ ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw
   aOut.UMin              = aUMin;
   aOut.UMax              = aUMax;
   aOut.IsMonotoneU       = !(aHasPosDu && aHasNegDu);
+  aOut.HasConcaveSeg     = aAnyConcave;
+  aOut.HasMixedConvexity = (aAnyConvex && aAnyConcave);
+  aOut.FitsInWallBounds  = true;
   aOut.IsInwardTaper     = theIsFirst ? (aOut.UAtContact > theSpanTol)
                                       : (aOut.UAtContact < theSpineEndU - theSpanTol);
   aOut.IsOutwardFlare    = theIsFirst ? (aUMin < -theSpanTol) : (aUMax > theSpineEndU + theSpanTol);
@@ -1421,13 +1433,25 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   const double aDContact   = thePlan.GoverningDist;
   const double aSpanTol    = std::max(10.0 * theTol3d, 1.e-3);
 
-  thePlan.OppUFirst = aOppU0Arr[aChosen];
-  thePlan.OppULast  = aOppU1Arr[aChosen];
+  thePlan.OppUFirst         = aOppU0Arr[aChosen];
+  thePlan.OppULast          = aOppU1Arr[aChosen];
+  thePlan.CylCenter         = aCenter;
+  thePlan.CylAxis           = aAxis;
+  thePlan.CylP1             = aP1;
+  thePlan.CylP2             = aP2;
+  thePlan.CylRadius         = theRadius;
+  thePlan.SpineLen          = aSpineLen;
+  thePlan.SpinePStart       = aPv;
+  thePlan.OppFace           = aFaces[1 - aChosen];
+  thePlan.NeedsShallowWedge = false;
 
   // Clip outer-wire end chains on CliffSide to aDContact (Option B: active cliff-rail domain).
   thePlan.EndChainFirst = clipEndChainToDist(aRawEndFirst[aChosen], aDContact, 0.0, true, aSpanTol);
   thePlan.EndChainLast =
     clipEndChainToDist(aRawEndLast[aChosen], aDContact, aSpineLen, false, aSpanTol);
+
+  thePlan.EndChainFirst.OppUAtEnd = thePlan.OppUFirst;
+  thePlan.EndChainLast.OppUAtEnd  = thePlan.OppULast;
 
   thePlan.CliffUFirst =
     thePlan.EndChainFirst.IsValid ? thePlan.EndChainFirst.UAtContact : 0.0;
@@ -1470,7 +1494,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     }
   }
 
-  // Guardrail 5 (V1 hardened scope gates for convex planar slanted/multi-face end chains).
+  // Guardrail 5 (v1 + V2-1 + V2-2 + V2-3 hardened scope gates for slanted/multi-face end chains).
   if (thePlan.CliffUFirst >= thePlan.CliffULast - aSpanTol
       || thePlan.OppUFirst >= thePlan.OppULast - aSpanTol)
   {
@@ -1478,29 +1502,38 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     return true;
   }
 
+  const double      aUOppBase   = (thePlan.CliffSide == 1) ? aCylAng : 0.0;
+  const gp_Pnt      aPOppRef    = (thePlan.CliffSide == 1) ? aP2 : aP1;
+  const gp_Dir      aNFrontOut  = aNormals[aChosen];
+  const gp_Dir      aVtSupDir   = aTrans[aChosen];
+  const gp_Dir      aVtOppDir   = aTrans[1 - aChosen];
+  const double      aMaxOppDist = gp_Vec(aPv, aPOppRef).Dot(gp_Vec(aVtOppDir));
+  const gp_Cylinder aFilCyl(aCylAx3, theRadius);
+  const double      aSignCyl    = (thePlan.CliffSide == 2) ? 1.0 : -1.0;
+
   auto checkEndChainV1 = [&](const ChFi3d_EndBoundaryChain& theCh, const bool theActive) -> bool {
     if (!theActive)
     {
       return true;
     }
+    if (theCh.HasMixedConvexity)
+    {
+      return false; // V2-1 guardrail: forbid mixed convex/concave segments on same end chain
+    }
     if (!theCh.IsMonotoneU)
     {
-      return false; // V1 gate: non-monotone zigzag/hourglass end chain (V2-2)
+      return false; // V1/V2-1 gate: non-monotone zigzag/hourglass end chain (V2-2)
     }
     if (theCh.IsSlanted && !theCh.ReachesContact)
     {
-      return false; // V1 gate: slanted end + low shoulder/overhang (V2-3)
+      return false; // V1/V2-1 gate: slanted end + low shoulder/overhang (V2-3)
     }
     for (int k = 1; k <= theCh.Segments.Length(); ++k)
     {
       const ChFi3d_EndBoundarySeg& aS = theCh.Segments.Value(k);
       if (!aS.IsLine || !aS.IsPlanarAdj)
       {
-        return false; // V1 gate: curved edge or non-planar end wall (V2-5)
-      }
-      if (!aS.IsConvex)
-      {
-        return false; // V1 gate: concave protruding slanted end wall (V2-1)
+        return false; // v1 gate: curved edge or non-planar end wall (V2-5)
       }
       const gp_Pln aPlS = BRepAdaptor_Surface(aS.AdjFace, false).Plane();
       if (std::abs(aPlS.Axis().Direction().Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
@@ -1515,6 +1548,337 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   {
     thePlan.IsRadiusTooLarge = true;
     return true;
+  }
+
+  // Stage 2 (Constraints 6-9): Evaluate finite-domain boundedness & side-wall hole safety
+  // for any concave protruding slanted end-wall chain.
+
+  auto evaluateConcaveWallBounds = [&](ChFi3d_EndBoundaryChain& theCh,
+                                       bool&                    theSideWallHoleConflict) {
+    theCh.FitsInWallBounds  = true;
+    theSideWallHoleConflict = false;
+    if (!theCh.IsValid || !theCh.HasConcaveSeg || theCh.Segments.IsEmpty())
+    {
+      return;
+    }
+
+    const int aN = theCh.Segments.Length();
+
+    // Constraint 9b: Check if any concave side-wall face F_k contains an inner wire (hole/boss)
+    // intruding into the fillet wedge cross-section (forbids BOTH Tier 1 and Tier 2).
+    for (int k = 1; k <= aN; ++k)
+    {
+      const TopoDS_Face& aFk = theCh.Segments.Value(k).AdjFace;
+      int                aNW = 0;
+      for (TopExp_Explorer aExW(aFk, TopAbs_WIRE); aExW.More(); aExW.Next())
+      {
+        ++aNW;
+      }
+      if (aNW > 1)
+      {
+        const TopoDS_Wire aOuterW = BRepTools::OuterWire(aFk);
+        for (TopExp_Explorer aExW(aFk, TopAbs_WIRE); aExW.More(); aExW.Next())
+        {
+          const TopoDS_Wire& aW = TopoDS::Wire(aExW.Current());
+          if (aW.IsSame(aOuterW))
+          {
+            continue;
+          }
+          for (TopExp_Explorer aExE(aW, TopAbs_EDGE); aExE.More(); aExE.Next())
+          {
+            const TopoDS_Edge& aEw = TopoDS::Edge(aExE.Current());
+            if (BRep_Tool::Degenerated(aEw))
+            {
+              continue;
+            }
+            BRepAdaptor_Curve aBCw(aEw);
+            const double      aEfw = aBCw.FirstParameter();
+            const double      aElw = aBCw.LastParameter();
+            if (aElw - aEfw <= Precision::PConfusion())
+            {
+              continue;
+            }
+            for (int s = 0; s <= 8; ++s)
+            {
+              const gp_Pnt aPw    = aBCw.Value(aEfw + (aElw - aEfw) * (static_cast<double>(s) / 8.0));
+              const double aDSupW = gp_Vec(aPv, aPw).Dot(gp_Vec(aVtSupDir));
+              const double aDOppW = gp_Vec(aPv, aPw).Dot(gp_Vec(aVtOppDir));
+              if (aDSupW >= -aSpanTol && aDSupW <= aDContact + aSpanTol && aDOppW >= -aSpanTol
+                  && aDOppW <= aMaxOppDist + aSpanTol)
+              {
+                const double aRDist = gp_Lin(aCenter, aAxis).Distance(aPw);
+                if (aRDist >= theRadius - aSpanTol)
+                {
+                  theSideWallHoleConflict = true;
+                  theCh.FitsInWallBounds  = false;
+                  return;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Constraint 6: Tier 1 & Tier 2 require uniform convexity across all segments in the end chain.
+    if (theCh.HasMixedConvexity)
+    {
+      theSideWallHoleConflict = true;
+      theCh.FitsInWallBounds  = false;
+      return;
+    }
+
+    // Constraint 7: P[0] = aOppLin intersect Pl(F_0) must lie strictly on bounded ArcOppBase.
+    const ChFi3d_EndBoundarySeg& aSeg0 = theCh.Segments.Value(1);
+    const TopoDS_Face&           aF0   = aSeg0.AdjFace;
+    const TopoDS_Vertex&         aV0   = aSeg0.StartVtx;
+    const gp_Pln                 aPl0  = BRepAdaptor_Surface(aF0, false).Plane();
+    IntAna_IntConicQuad aIntBase(gp_Lin(aPOppRef, aAxis), aPl0, Precision::Angular(), Precision::Confusion());
+    if (!aIntBase.IsDone() || aIntBase.IsParallel() || aIntBase.NbPoints() < 1)
+    {
+      theCh.FitsInWallBounds = false;
+      return;
+    }
+    const gp_Pnt aPBaseEnd = aIntBase.Point(1);
+
+    TopoDS_Edge aArcOppBase;
+    for (TopExp_Explorer aExE(thePlan.OppFace, TopAbs_EDGE); aExE.More(); aExE.Next())
+    {
+      const TopoDS_Edge& aEc = TopoDS::Edge(aExE.Current());
+      if (BRep_Tool::Degenerated(aEc) || aEc.IsSame(aSeg0.Edge) || !theEFMap.Contains(aEc))
+      {
+        continue;
+      }
+      TopoDS_Vertex aVa, aVb;
+      TopExp::Vertices(aEc, aVa, aVb);
+      if (!aV0.IsSame(aVa) && !aV0.IsSame(aVb))
+      {
+        continue;
+      }
+      for (NCollection_List<TopoDS_Shape>::Iterator aItF(theEFMap(aEc)); aItF.More(); aItF.Next())
+      {
+        if (aItF.Value().IsSame(aF0))
+        {
+          aArcOppBase = aEc;
+          break;
+        }
+      }
+      if (!aArcOppBase.IsNull())
+      {
+        break;
+      }
+    }
+    if (aArcOppBase.IsNull())
+    {
+      theCh.FitsInWallBounds = false;
+      return;
+    }
+    {
+      BRepAdaptor_Curve aBcArc(aArcOppBase);
+      Extrema_ExtPC     aExt(aPBaseEnd, aBcArc);
+      double            aMinDist = RealLast();
+      if (aExt.IsDone())
+      {
+        for (int e = 1; e <= aExt.NbExt(); ++e)
+        {
+          aMinDist = std::min(aMinDist, std::sqrt(aExt.SquareDistance(e)));
+        }
+      }
+      // Also check endpoint distances
+      TopoDS_Vertex aVa, aVb;
+      TopExp::Vertices(aArcOppBase, aVa, aVb);
+      if (!aVa.IsNull())
+      {
+        aMinDist = std::min(aMinDist, aPBaseEnd.Distance(BRep_Tool::Pnt(aVa)));
+      }
+      if (!aVb.IsNull())
+      {
+        aMinDist = std::min(aMinDist, aPBaseEnd.Distance(BRep_Tool::Pnt(aVb)));
+      }
+      if (aMinDist > aSpanTol)
+      {
+        theCh.FitsInWallBounds = false;
+        return;
+      }
+    }
+
+    // Constraint 8: For multi-face concave chains, each internal crease must intersect
+    // the fillet cylinder strictly inside (0, L_edge) along the forward (+N_front) direction.
+    std::vector<double> aUJoints(aN + 1, 0.0);
+    aUJoints[0]  = aUOppBase;
+    aUJoints[aN] = aUCliffBase;
+    for (int k = 1; k < aN; ++k)
+    {
+      const ChFi3d_EndBoundarySeg& aSegLow  = theCh.Segments.Value(k);
+      const ChFi3d_EndBoundarySeg& aSegHigh = theCh.Segments.Value(k + 1);
+      if (aSegHigh.SameFaceWithPrev)
+      {
+        continue;
+      }
+      const TopoDS_Vertex& aVk  = aSegLow.EndVtx;
+      const gp_Pnt         aPVk = BRep_Tool::Pnt(aVk);
+      TopoDS_Edge          aESplit;
+      for (TopExp_Explorer aExE(aSegLow.AdjFace, TopAbs_EDGE); aExE.More(); aExE.Next())
+      {
+        const TopoDS_Edge& aEc = TopoDS::Edge(aExE.Current());
+        if (BRep_Tool::Degenerated(aEc) || aEc.IsSame(aSegLow.Edge) || aEc.IsSame(aSegHigh.Edge)
+            || !theEFMap.Contains(aEc))
+        {
+          continue;
+        }
+        TopoDS_Vertex aVa, aVb;
+        TopExp::Vertices(aEc, aVa, aVb);
+        if (!aVk.IsSame(aVa) && !aVk.IsSame(aVb))
+        {
+          continue;
+        }
+        for (NCollection_List<TopoDS_Shape>::Iterator aItF(theEFMap(aEc)); aItF.More(); aItF.Next())
+        {
+          if (aItF.Value().IsSame(aSegHigh.AdjFace))
+          {
+            aESplit = aEc;
+            break;
+          }
+        }
+        if (!aESplit.IsNull())
+        {
+          break;
+        }
+      }
+      if (aESplit.IsNull())
+      {
+        theCh.FitsInWallBounds = false;
+        return;
+      }
+      BRepAdaptor_Curve aBcSp(aESplit);
+      if (aBcSp.GetType() != GeomAbs_Line)
+      {
+        theCh.FitsInWallBounds = false;
+        return;
+      }
+      TopoDS_Vertex aVa, aVb;
+      TopExp::Vertices(aESplit, aVa, aVb);
+      const TopoDS_Vertex aVOther = aVk.IsSame(aVa) ? aVb : aVa;
+      const gp_Pnt        aPOther = BRep_Tool::Pnt(aVOther);
+      const gp_Vec        aVEdge(aPVk, aPOther);
+      const double        aEdgeLen = aVEdge.Magnitude();
+      if (aEdgeLen <= aSpanTol || aVEdge.Dot(gp_Vec(aNFrontOut)) <= 1.e-3)
+      {
+        theCh.FitsInWallBounds = false;
+        return;
+      }
+      const gp_Dir        aDirFwd(aVEdge);
+      IntAna_IntConicQuad aIntSp(gp_Lin(aPVk, aDirFwd), IntAna_Quadric(aFilCyl));
+      if (!aIntSp.IsDone() || aIntSp.IsInQuadric() || aIntSp.NbPoints() < 1)
+      {
+        theCh.FitsInWallBounds = false;
+        return;
+      }
+      bool   aFound = false;
+      double aBestT = RealLast();
+      double aBestU = 0.0;
+      for (int r = 1; r <= aIntSp.NbPoints(); ++r)
+      {
+        const double aT = aIntSp.ParamOnConic(r);
+        if (aT <= aSpanTol || aT >= aEdgeLen - aSpanTol)
+        {
+          continue;
+        }
+        double aUc = 0.0, aVc = 0.0;
+        ElSLib::CylinderParameters(aCylAx3, theRadius, aIntSp.Point(r), aUc, aVc);
+        while (aUc < -M_PI)
+          aUc += 2.0 * M_PI;
+        while (aUc >= M_PI)
+          aUc -= 2.0 * M_PI;
+        if (aUc > Precision::Angular() && aUc < aCylAng - Precision::Angular() && aT < aBestT)
+        {
+          aFound = true;
+          aBestT = aT;
+          aBestU = aUc;
+        }
+      }
+      if (!aFound)
+      {
+        theCh.FitsInWallBounds = false;
+        return;
+      }
+      aUJoints[k] = aBestU;
+    }
+
+    // Verify strict u_cyl monotonicity on concave multi-face chains as well.
+    for (int k = 0; k < aN; ++k)
+    {
+      if (aSignCyl * (aUJoints[k + 1] - aUJoints[k]) <= 1.e-3)
+      {
+        theSideWallHoleConflict = true;
+        theCh.FitsInWallBounds  = false;
+        return;
+      }
+    }
+
+    // Constraint 9a: 17-point analytical ellipse classification strictly inside each F_k.
+    const double aClassTol = std::max(theTol3d, 1.e-5);
+    for (int k = 0; k < aN; ++k)
+    {
+      TopoDS_Face aFkFwd = theCh.Segments.Value(k + 1).AdjFace;
+      aFkFwd.Orientation(TopAbs_FORWARD);
+      const gp_Pln            aPlk   = BRepAdaptor_Surface(aFkFwd, false).Plane();
+      const gp_Dir            aNk    = aPlk.Axis().Direction();
+      const double            aDenom = gp_Vec(aAxis).Dot(gp_Vec(aNk));
+      const double            aCk    = gp_Vec(aCenter, aPlk.Location()).Dot(gp_Vec(aNk));
+      BRepTopAdaptor_FClass2d aFkClass(aFkFwd, aClassTol);
+      const double            aU0k = aUJoints[k];
+      const double            aU1k = aUJoints[k + 1];
+      constexpr int           aNSamp = 17;
+      for (int s = 1; s < aNSamp - 1; ++s)
+      {
+        const double aUk = aU0k + (aU1k - aU0k) * (static_cast<double>(s) / (aNSamp - 1));
+        const double aVk =
+          (aCk
+           - theRadius
+               * (std::cos(aUk) * gp_Vec(aCylX).Dot(gp_Vec(aNk))
+                  + std::sin(aUk) * gp_Vec(aCylY).Dot(gp_Vec(aNk))))
+          / aDenom;
+        const gp_Pnt aPk = aCenter.Translated(theRadius * std::cos(aUk) * gp_Vec(aCylX)
+                                              + theRadius * std::sin(aUk) * gp_Vec(aCylY)
+                                              + aVk * gp_Vec(aAxis));
+        double       aUf = 0.0, aVf = 0.0;
+        ElSLib::PlaneParameters(aPlk.Position(), aPk, aUf, aVf);
+        if (aFkClass.Perform(gp_Pnt2d(aUf, aVf)) != TopAbs_IN)
+        {
+          theCh.FitsInWallBounds = false;
+          return;
+        }
+      }
+    }
+  };
+
+  bool aSideHoleFirst = false;
+  bool aSideHoleLast  = false;
+  evaluateConcaveWallBounds(thePlan.EndChainFirst, aSideHoleFirst);
+  evaluateConcaveWallBounds(thePlan.EndChainLast, aSideHoleLast);
+  if (aSideHoleFirst || aSideHoleLast)
+  {
+    thePlan.IsRadiusTooLarge = true;
+    return true;
+  }
+
+  const bool aFirstShallow =
+    thePlan.EndChainFirst.IsValid && thePlan.EndChainFirst.HasConcaveSeg
+    && !thePlan.EndChainFirst.FitsInWallBounds;
+  const bool aLastShallow =
+    thePlan.EndChainLast.IsValid && thePlan.EndChainLast.HasConcaveSeg
+    && !thePlan.EndChainLast.FitsInWallBounds;
+  if (aFirstShallow || aLastShallow)
+  {
+    // Constraint 10: forbid outward-flaring shallow concave wings (would jut out or corrupt).
+    if ((aFirstShallow && thePlan.EndChainFirst.IsOutwardFlare)
+        || (aLastShallow && thePlan.EndChainLast.IsOutwardFlare))
+    {
+      thePlan.IsRadiusTooLarge = true;
+      return true;
+    }
+    thePlan.NeedsShallowWedge = true;
   }
 
   std::vector<ChFi3d_CliffSpan> aRawSpans;
@@ -1736,6 +2100,12 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       thePlan.HasOverhang = true;
       break;
     }
+  }
+  // Constraint 11: Shallow concave wing + overhang/stepped notch on same spine is forbidden.
+  if (thePlan.NeedsShallowWedge && (thePlan.HasOverhang || thePlan.Spans.Length() != 1))
+  {
+    thePlan.IsRadiusTooLarge = true;
+    return true;
   }
 
   // Discover transverse step risers between adjacent spans when any span overhangs.

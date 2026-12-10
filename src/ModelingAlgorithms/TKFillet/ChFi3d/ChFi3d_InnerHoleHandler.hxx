@@ -42,6 +42,10 @@ public:
   //! ChFi3d_Builder::Compute() proceed along its normal fast path.
   Standard_EXPORT static bool TryComputeWithInnerHoles(ChFi3d_Builder& theBuilder);
 
+  //! Tier 2 handler for V2-1 shallow protruding concave slanted end-walls whose
+  //! cliff-edge fillet cylinder exits the front of the wing onto the base floor.
+  //! Returns true if this handler took ownership (succeeded or cleanly refused).
+  Standard_EXPORT static bool TryComputeShallowConcaveCliff(ChFi3d_Builder& theBuilder);
 };
 
 #endif // _ChFi3d_InnerHoleHandler_HeaderFile

@@ -148,6 +148,7 @@ struct ChFi3d_CliffBuilderState
   ChFi3d_CliffSelectPolicy                   Policy          = ChFi3d_CliffSelectMidpoint;
   bool                                       KeepFeatures       = true;
   bool                                       InInnerHolePass    = false;
+  bool                                       InShallowCliffPass = false;
   NCollection_DataMap<int, ChFi3d_CliffPlan> Plans;
   occ::handle<BRepTools_History>             PostHistory;
   NCollection_List<TopoDS_Shape>             PostModifiedBuf;
@@ -203,6 +204,19 @@ void ChFi3d_Builder::setInInnerHolePass(const bool theFlag)
 {
   std::lock_guard<std::mutex> aLock(cliffStateMutex());
   cliffStateMap()[this].InInnerHolePass = theFlag;
+}
+
+bool ChFi3d_Builder::inShallowCliffPass() const
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  const auto                  aIt = cliffStateMap().find(this);
+  return (aIt != cliffStateMap().end()) ? aIt->second.InShallowCliffPass : false;
+}
+
+void ChFi3d_Builder::setInShallowCliffPass(const bool theFlag)
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  cliffStateMap()[this].InShallowCliffPass = theFlag;
 }
 
 occ::handle<BRepTools_History> ChFi3d_Builder::postHistory() const
@@ -360,6 +374,13 @@ void ChFi3d_Builder::Compute()
   if (!inInnerHolePass())
   {
     if (ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(*this))
+    {
+      return;
+    }
+  }
+  if (!inShallowCliffPass() && myOverflowMode != ChFi3d_OverflowNone)
+  {
+    if (ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(*this))
     {
       return;
     }

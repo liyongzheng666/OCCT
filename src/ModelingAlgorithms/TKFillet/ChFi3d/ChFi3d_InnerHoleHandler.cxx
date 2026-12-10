@@ -26,6 +26,7 @@
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
+#include <BRepGProp.hxx>
 #include <BRepGProp_Face.hxx>
 #include <BRepLib.hxx>
 #include <BRepPrimAPI_MakeCone.hxx>
@@ -46,6 +47,8 @@
 #include <ChFiDS_Stripe.hxx>
 #include <ElCLib.hxx>
 #include <ElSLib.hxx>
+#include <GC_MakeArcOfCircle.hxx>
+#include <GProp_GProps.hxx>
 #include <Geom2d_Curve.hxx>
 #include <GeomLib_IsPlanarSurface.hxx>
 #include <Geom_SurfaceOfLinearExtrusion.hxx>
@@ -3253,7 +3256,25 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
         }
       }
     }
-
+    else
+    {
+      // Sub-builder took a post-history path (e.g., V2-1 Tier 2 shallow-wing cliff wedge).
+      // Collect newly generated fillet faces (faces in aFilletShape not present in aCleanShape).
+      NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aCleanFaceSet;
+      TopExp::MapShapes(aCleanShape, TopAbs_FACE, aCleanFaceSet);
+      for (TopExp_Explorer aExF(aFilletShape, TopAbs_FACE); aExF.More(); aExF.Next())
+      {
+        const TopoDS_Face& aF = TopoDS::Face(aExF.Current());
+        if (!aCleanFaceSet.Contains(aF)
+            && BRepAdaptor_Surface(aF, false).GetType() == GeomAbs_Cylinder)
+        {
+          if (aNewFaceMap.Add(aF))
+          {
+            aBB.Add(aNewFilletComp, aF);
+          }
+        }
+      }
+    }
 
     // Step C1: Re-attach kept raised protrusions via BOPAlgo_FUSE
     NCollection_List<TopoDS_Shape> aFuseTools;
@@ -3397,7 +3418,8 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
     {
       aTotalHist->Merge(aHistRem);
     }
-    occ::handle<BRepTools_History> aHistSub = buildSubFilletHistory(aCleanShape, aSub);
+    occ::handle<BRepTools_History> aHistSub =
+      !aSub.postHistory().IsNull() ? aSub.postHistory() : buildSubFilletHistory(aCleanShape, aSub);
     if (!aHistSub.IsNull())
     {
       aTotalHist->Merge(aHistSub);
@@ -3427,3 +3449,467 @@ bool ChFi3d_InnerHoleHandler::TryComputeWithInnerHoles(ChFi3d_Builder& theBuilde
   }
 }
 
+//=================================================================================================
+
+bool ChFi3d_InnerHoleHandler::TryComputeShallowConcaveCliff(ChFi3d_Builder& theBuilder)
+{
+  ChFi3d_FilBuilder* aFilBuilder = dynamic_cast<ChFi3d_FilBuilder*>(&theBuilder);
+  if (aFilBuilder == nullptr || theBuilder.myOverflowMode == ChFi3d_OverflowNone)
+  {
+    return false;
+  }
+
+  TopExp_Explorer aExpSol(theBuilder.myShape, TopAbs_SOLID);
+  if (!aExpSol.More())
+  {
+    return false;
+  }
+
+  struct ShallowEdgePlan
+  {
+    occ::handle<ChFiDS_Stripe> Stripe;
+    int                        EdgeIdx = 0;
+    TopoDS_Edge                Edge;
+    ChFi3d_CliffPlan           Plan;
+  };
+  std::vector<ShallowEdgePlan> aTier2Edges;
+  NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aTier2EdgeSet;
+  NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aTier2VtxSet;
+  bool                                                   aAnyNonConstOrOverhang = false;
+
+  for (NCollection_List<occ::handle<ChFiDS_Stripe>>::Iterator aIt(theBuilder.myListStripe);
+       aIt.More();
+       aIt.Next())
+  {
+    occ::handle<ChFiDS_FilSpine> aFsp = occ::down_cast<ChFiDS_FilSpine>(aIt.Value()->Spine());
+    if (aFsp.IsNull())
+    {
+      continue;
+    }
+    aFsp->Load();
+
+    TopAbs_Orientation aRefOr1 = TopAbs_FORWARD, aRefOr2 = TopAbs_FORWARD;
+    int                aRefChoix = 0;
+    theBuilder.StripeOrientations(aFsp, aRefOr1, aRefOr2, aRefChoix);
+
+    for (int ie = 1; ie <= aFsp->NbEdges(); ++ie)
+    {
+      occ::handle<BRepAdaptor_Surface> aHS1, aHS2;
+      theBuilder.ConexFaces(aFsp, ie, aHS1, aHS2);
+      if (aHS1.IsNull() || aHS2.IsNull() || aHS1->GetType() != GeomAbs_Plane
+          || aHS2->GetType() != GeomAbs_Plane)
+      {
+        continue;
+      }
+      if (aFsp->CurrentElementarySpine(ie).GetType() != GeomAbs_Line)
+      {
+        continue;
+      }
+
+      const TopoDS_Edge aSpE = aFsp->Edges(ie);
+      const gp_Pln      aPl2 = aHS2->Plane();
+      const gp_Dir      aN2  = computePlanarSolidNormal(aPl2, aHS2->Face());
+      gp_Vec            aVIn1;
+      if (!computeInwardVecOnFace(aSpE, aHS1->Face(), aVIn1) || aVIn1.Dot(gp_Vec(aN2)) <= 1.e-3)
+      {
+        continue; // Only concave edges can have cliff-edge overflow
+      }
+
+      const double aRad = aFsp->IsConstant(ie) ? aFsp->Radius(ie) : aFsp->MaxRadFromSeqAndLaws();
+      if (aRad <= theBuilder.tolapp3d)
+      {
+        continue;
+      }
+
+      TopAbs_Orientation aOr1 = aHS1->Face().Orientation();
+      TopAbs_Orientation aOr2 = aHS2->Face().Orientation();
+      ChFi3d::NextSide(aOr1, aOr2, aRefOr1, aRefOr2, aRefChoix);
+
+      ChFi3d_CliffPlan aPlan;
+      if (!ChFi3d_CliffEdgeFinder::BuildPlan(aFsp,
+                                             ie,
+                                             aHS1,
+                                             aHS2,
+                                             aOr1,
+                                             aOr2,
+                                             aRad,
+                                             theBuilder.myOverflowMode,
+                                             theBuilder.myEFMap,
+                                             theBuilder.tolapp3d,
+                                             aPlan,
+                                             theBuilder.cliffSelectPolicy()))
+      {
+        continue;
+      }
+      if (!aPlan.IsActive || aPlan.IsRadiusTooLarge || !aPlan.NeedsShallowWedge)
+      {
+        continue;
+      }
+
+      if (!aFsp->IsConstant(ie) || aPlan.HasOverhang || aPlan.Spans.Length() != 1)
+      {
+        aAnyNonConstOrOverhang = true;
+      }
+      aTier2Edges.push_back({aIt.Value(), ie, aSpE, aPlan});
+      aTier2EdgeSet.Add(aSpE);
+      for (TopExp_Explorer aExV(aSpE, TopAbs_VERTEX); aExV.More(); aExV.Next())
+      {
+        aTier2VtxSet.Add(aExV.Current());
+      }
+    }
+  }
+
+  if (aTier2Edges.empty())
+  {
+    return false;
+  }
+
+  auto failCleanly = [&]() -> bool {
+    theBuilder.done      = false;
+    theBuilder.hasresult = false;
+    theBuilder.badstripes.Clear();
+    for (NCollection_List<occ::handle<ChFiDS_Stripe>>::Iterator aIt(theBuilder.myListStripe);
+         aIt.More();
+         aIt.Next())
+    {
+      if (!aIt.Value()->Spine().IsNull())
+      {
+        aIt.Value()->Spine()->SetErrorStatus(ChFiDS_RadiusTooLarge);
+      }
+      theBuilder.badstripes.Append(aIt.Value());
+    }
+    return true;
+  };
+
+  if (aAnyNonConstOrOverhang)
+  {
+    return failCleanly();
+  }
+
+  // Constraint 11: Forbid any other filleted edge sharing a vertex with a Tier-2 shallow-wing edge.
+  std::vector<occ::handle<ChFiDS_Stripe>> aOtherStripes;
+  for (NCollection_List<occ::handle<ChFiDS_Stripe>>::Iterator aIt(theBuilder.myListStripe);
+       aIt.More();
+       aIt.Next())
+  {
+    const occ::handle<ChFiDS_Spine>& aSp = aIt.Value()->Spine();
+    if (aSp.IsNull())
+    {
+      continue;
+    }
+    bool aStripeHasTier2 = false;
+    for (int ie = 1; ie <= aSp->NbEdges(); ++ie)
+    {
+      const TopoDS_Edge& aE = aSp->Edges(ie);
+      if (aTier2EdgeSet.Contains(aE))
+      {
+        aStripeHasTier2 = true;
+        continue;
+      }
+      for (TopExp_Explorer aExV(aE, TopAbs_VERTEX); aExV.More(); aExV.Next())
+      {
+        if (aTier2VtxSet.Contains(aExV.Current()))
+        {
+          return failCleanly(); // Shared vertex with another filleted edge -> unsafe
+        }
+      }
+    }
+    if (aStripeHasTier2 && aSp->NbEdges() > 1)
+    {
+      return failCleanly();
+    }
+    if (!aStripeHasTier2)
+    {
+      aOtherStripes.push_back(aIt.Value());
+    }
+  }
+
+  try
+  {
+    OCC_CATCH_SIGNALS
+
+    auto computeVol = [](const TopoDS_Shape& theS) -> double {
+      GProp_GProps aProps;
+      BRepGProp::VolumeProperties(theS, aProps);
+      return aProps.Mass();
+    };
+    auto countSolids = [](const TopoDS_Shape& theS) -> int {
+      int aCnt = 0;
+      for (TopExp_Explorer aEx(theS, TopAbs_SOLID); aEx.More(); aEx.Next())
+      {
+        ++aCnt;
+      }
+      return aCnt;
+    };
+
+    const double aOrigVol    = computeVol(theBuilder.myShape);
+    const int    aOrigSolids = countSolids(theBuilder.myShape);
+
+    NCollection_List<TopoDS_Shape> aWedges;
+    double                         aTotalWedgeVol = 0.0;
+
+    for (const ShallowEdgePlan& aItem : aTier2Edges)
+    {
+      const ChFi3d_CliffPlan& aP = aItem.Plan;
+      const double            aR = aP.CylRadius;
+      if (aR <= Precision::Confusion() || aP.SpineLen <= Precision::Confusion())
+      {
+        return failCleanly();
+      }
+
+      // Compute axial span [aUStart, aUEnd] along aP.CylAxis (extending only if an opposite CONVEX
+      // end-wall flares outward, which will then be clipped cleanly by its convex half-space).
+      double aUStart = 0.0;
+      double aUEnd   = aP.SpineLen;
+      if (aP.EndChainFirst.IsValid && !aP.EndChainFirst.HasConcaveSeg)
+      {
+        aUStart = std::min(aUStart, std::min(aP.EndChainFirst.UMin, aP.OppUFirst));
+      }
+      if (aP.EndChainLast.IsValid && !aP.EndChainLast.HasConcaveSeg)
+      {
+        aUEnd = std::max(aUEnd, std::max(aP.EndChainLast.UMax, aP.OppULast));
+      }
+      const double aSpanLen = aUEnd - aUStart;
+      if (aSpanLen <= Precision::Confusion())
+      {
+        return failCleanly();
+      }
+
+      const gp_Vec aShiftStart = aUStart * gp_Vec(aP.CylAxis);
+      const gp_Pnt aPCorn      = aP.SpinePStart.Translated(aShiftStart);
+      const gp_Pnt aPP1        = aP.CylP1.Translated(aShiftStart);
+      const gp_Pnt aPP2        = aP.CylP2.Translated(aShiftStart);
+      const gp_Pnt aPCen       = aP.CylCenter.Translated(aShiftStart);
+
+      const gp_Vec aV1(aPCen, aPP1);
+      const gp_Vec aV2(aPCen, aPP2);
+      gp_Vec       aVMid = aV1 + aV2;
+      if (aVMid.SquareMagnitude() <= Precision::SquareConfusion())
+      {
+        return failCleanly();
+      }
+      aVMid.Normalize();
+      const gp_Pnt aPMidArc = aPCen.Translated(aR * aVMid);
+
+      GC_MakeArcOfCircle aMakeArc(aPP1, aPMidArc, aPP2);
+      if (!aMakeArc.IsDone())
+      {
+        return failCleanly();
+      }
+      TopoDS_Edge aE1   = BRepBuilderAPI_MakeEdge(aPCorn, aPP1).Edge();
+      TopoDS_Edge aEArc = BRepBuilderAPI_MakeEdge(aMakeArc.Value()).Edge();
+      TopoDS_Edge aE2   = BRepBuilderAPI_MakeEdge(aPP2, aPCorn).Edge();
+      BRepBuilderAPI_MakeWire aMW(aE1, aEArc, aE2);
+      if (!aMW.IsDone())
+      {
+        return failCleanly();
+      }
+      BRepBuilderAPI_MakeFace aMF(aMW.Wire(), true);
+      if (!aMF.IsDone())
+      {
+        return failCleanly();
+      }
+      TopoDS_Shape aWedge =
+        BRepPrimAPI_MakePrism(aMF.Face(), aSpanLen * gp_Vec(aP.CylAxis), true).Shape();
+      if (aWedge.IsNull())
+      {
+        return failCleanly();
+      }
+
+      // Constraint 11: Clip W_fillet by any opposite-end CONVEX slanted/multi-face chain.
+      auto clipByConvexChain = [&](const ChFi3d_EndBoundaryChain& theCh) -> bool {
+        if (!theCh.IsValid || theCh.HasConcaveSeg
+            || (!theCh.IsSlanted && theCh.Segments.Length() < 2))
+        {
+          return true;
+        }
+        Bnd_Box aBox;
+        BRepBndLib::Add(aWedge, aBox);
+        double aX1, aY1, aZ1, aX2, aY2, aZ2;
+        aBox.Get(aX1, aY1, aZ1, aX2, aY2, aZ2);
+        const double aBig =
+          4.0 * std::max({aX2 - aX1, aY2 - aY1, aZ2 - aZ1, aR, aSpanLen, 10.0});
+
+        const int aNSeg = theCh.Segments.Length();
+        for (int k = 1; k <= aNSeg; ++k)
+        {
+          const ChFi3d_EndBoundarySeg& aSeg = theCh.Segments.Value(k);
+          if (!aSeg.IsPlanarAdj || aSeg.AdjFace.IsNull())
+          {
+            continue;
+          }
+          const gp_Pln aPlW = BRepAdaptor_Surface(aSeg.AdjFace, false).Plane();
+          const gp_Dir aNO  = computePlanarSolidNormal(aPlW, aSeg.AdjFace);
+          const gp_Ax3 aAx(aPlW.Location(), aNO);
+          const gp_Vec aVx(aAx.XDirection());
+          const gp_Vec aVy(aAx.YDirection());
+          const gp_Pnt aOrig = aPlW.Location();
+          BRepBuilderAPI_MakePolygon aPoly(aOrig.Translated(-aBig * aVx - aBig * aVy),
+                                           aOrig.Translated(aBig * aVx - aBig * aVy),
+                                           aOrig.Translated(aBig * aVx + aBig * aVy),
+                                           aOrig.Translated(-aBig * aVx + aBig * aVy),
+                                           true);
+          if (!aPoly.IsDone())
+          {
+            return false;
+          }
+          BRepBuilderAPI_MakeFace aFClip(aPoly.Wire(), true);
+          if (!aFClip.IsDone())
+          {
+            return false;
+          }
+          TopoDS_Shape aHalfSpace =
+            BRepPrimAPI_MakePrism(aFClip.Face(), aBig * gp_Vec(aNO), true).Shape();
+          BOPAlgo_BOP aCutW;
+          aCutW.SetOperation(BOPAlgo_CUT);
+          aCutW.AddArgument(aWedge);
+          aCutW.AddTool(aHalfSpace);
+          aCutW.SetRunParallel(false);
+          aCutW.Perform();
+          if (aCutW.HasErrors() || aCutW.Shape().IsNull())
+          {
+            return false;
+          }
+          aWedge = aCutW.Shape();
+        }
+        return true;
+      };
+
+      if (!clipByConvexChain(aP.EndChainFirst) || !clipByConvexChain(aP.EndChainLast))
+      {
+        return failCleanly();
+      }
+      if (!BRepCheck_Analyzer(aWedge).IsValid())
+      {
+        return failCleanly();
+      }
+      aTotalWedgeVol += computeVol(aWedge);
+      aWedges.Append(aWedge);
+    }
+
+    // Fuse all shallow-wing cliff wedges with myShape
+    BOPAlgo_BOP aFuse;
+    aFuse.SetOperation(BOPAlgo_FUSE);
+    aFuse.AddArgument(theBuilder.myShape);
+    for (NCollection_List<TopoDS_Shape>::Iterator aItW(aWedges); aItW.More(); aItW.Next())
+    {
+      aFuse.AddTool(aItW.Value());
+    }
+    aFuse.SetRunParallel(false);
+    aFuse.SetToFillHistory(true);
+    aFuse.Perform();
+
+    // Constraint 12: Strict post-fuse topological & geometric verification
+    if (aFuse.HasErrors() || aFuse.Shape().IsNull()
+        || !BRepCheck_Analyzer(aFuse.Shape()).IsValid())
+    {
+      return failCleanly();
+    }
+    TopoDS_Shape aFusedShape = aFuse.Shape();
+    const double aDeltaVol   = computeVol(aFusedShape) - aOrigVol;
+    if (countSolids(aFusedShape) != aOrigSolids || aDeltaVol <= Precision::Confusion()
+        || aDeltaVol > aTotalWedgeVol + 1.0)
+    {
+      return failCleanly();
+    }
+
+    occ::handle<BRepTools_History> aTotalHist = new BRepTools_History();
+    if (!aFuse.History().IsNull())
+    {
+      aTotalHist->Merge(aFuse.History());
+    }
+
+    // Unify coplanar adjacent cap/support faces (e.g., right wedge cap + boss right face)
+    // so Tier 2 produces the same minimal clean face topology as Tier 1.
+    ShapeUpgrade_UnifySameDomain aUni(aFusedShape, true, true, false);
+    aUni.Build();
+    if (!aUni.Shape().IsNull() && BRepCheck_Analyzer(aUni.Shape()).IsValid()
+        && countSolids(aUni.Shape()) == aOrigSolids)
+    {
+      aFusedShape = aUni.Shape();
+      if (!aUni.History().IsNull())
+      {
+        aTotalHist->Merge(aUni.History());
+      }
+    }
+
+    TopoDS_Shape aFinalShape = aFusedShape;
+
+    // If there were disjoint non-Tier-2 stripes in the same MakeFillet call, run them cleanly
+    if (!aOtherStripes.empty())
+    {
+      NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aFusedEdgeMap;
+      TopExp::MapShapes(aFusedShape, aFusedEdgeMap);
+
+      ChFi3d_FilBuilder aSub(aFusedShape, aFilBuilder->GetFilletShape(), theBuilder.angular);
+      aSub.SetParams(theBuilder.tolappangle,
+                     theBuilder.tolesp,
+                     theBuilder.tol2d,
+                     theBuilder.tolapp3d,
+                     theBuilder.tolapp2d,
+                     theBuilder.fleche);
+      aSub.SetContinuity(theBuilder.myConti, theBuilder.angular);
+      aSub.SetOverflowMode(aFilBuilder->GetOverflowMode());
+      aSub.SetCliffSelectPolicy(aFilBuilder->GetCliffSelectPolicy());
+      aSub.SetKeepFeatures(theBuilder.keepFeatures());
+      aSub.setInShallowCliffPass(true);
+
+      for (const occ::handle<ChFiDS_Stripe>& aSt : aOtherStripes)
+      {
+        occ::handle<ChFiDS_FilSpine> aFsp = occ::down_cast<ChFiDS_FilSpine>(aSt->Spine());
+        if (aFsp.IsNull() || aFsp->NbEdges() < 1)
+        {
+          return failCleanly();
+        }
+        const TopoDS_Edge aFirstM =
+          mapEdgeToClean(aFsp->Edges(1), aFuse.History(), aFusedEdgeMap, aFusedShape);
+        if (aFirstM.IsNull())
+        {
+          return failCleanly();
+        }
+        if (aFsp->IsConstant())
+        {
+          aSub.Add(aFsp->Radius(), aFirstM);
+        }
+        else
+        {
+          aSub.Add(aFirstM);
+          const int aIC = aSub.Contains(aFirstM);
+          if (aIC <= 0)
+          {
+            return failCleanly();
+          }
+          const NCollection_Sequence<gp_XY>& aPR = aFsp->ParAndRad();
+          for (int ip = 1; ip <= aPR.Length(); ++ip)
+          {
+            aSub.SetRadius(aPR.Value(ip), aIC, 0);
+          }
+        }
+      }
+      aSub.Compute();
+      if (!aSub.IsDone() || aSub.Shape().IsNull() || !BRepCheck_Analyzer(aSub.Shape()).IsValid())
+      {
+        return failCleanly();
+      }
+      aFinalShape = aSub.Shape();
+      occ::handle<BRepTools_History> aHistSub =
+        !aSub.postHistory().IsNull() ? aSub.postHistory() : buildSubFilletHistory(aFusedShape, aSub);
+      if (!aHistSub.IsNull())
+      {
+        aTotalHist->Merge(aHistSub);
+      }
+    }
+
+    theBuilder.myShapeResult = aFinalShape;
+    theBuilder.done          = true;
+    theBuilder.hasresult     = false;
+    theBuilder.badstripes.Clear();
+    theBuilder.badvertices.Clear();
+    theBuilder.setPostHistory(aTotalHist);
+    return true;
+  }
+  catch (const Standard_Failure&)
+  {
+    return failCleanly();
+  }
+}

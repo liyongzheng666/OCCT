@@ -788,6 +788,8 @@ protected:
   void                                               setKeepFeatures(const bool theKeep);
   bool                                               inInnerHolePass() const;
   void                                               setInInnerHolePass(const bool theFlag);
+  bool                                               inShallowCliffPass() const;
+  void                                               setInShallowCliffPass(const bool theFlag);
   occ::handle<BRepTools_History>                     postHistory() const;
   void                                               setPostHistory(const occ::handle<BRepTools_History>& theHist);
   NCollection_DataMap<int, ChFi3d_CliffPlan>&        cliffPlans();

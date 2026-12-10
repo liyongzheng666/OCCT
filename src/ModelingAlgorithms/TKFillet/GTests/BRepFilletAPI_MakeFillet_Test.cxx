@@ -3319,3 +3319,143 @@ TEST(BRepFilletAPI_MakeFilletTest, StandardFillet_ConvexConcaveCurvedAndVarRad)
   }
 }
 
+TEST(BRepFilletAPI_MakeFilletTest, CliffV21_ConcaveSlantedWallsAndGuardrails)
+{
+  auto makePolyExtrude =
+    [](const std::vector<std::pair<double, double>>& theXZ, double theY0, double theY1) {
+      BRepBuilderAPI_MakePolygon aPoly;
+      for (const auto& aPt : theXZ)
+      {
+        aPoly.Add(gp_Pnt(aPt.first, theY0, aPt.second));
+      }
+      aPoly.Close();
+      return BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aPoly.Wire()).Face(),
+                                   gp_Vec(0.0, theY1 - theY0, 0.0))
+        .Shape();
+    };
+
+  auto unify = [](const TopoDS_Shape& theS) {
+    ShapeUpgrade_UnifySameDomain aUni(theS, true, true, false);
+    aUni.Build();
+    return aUni.Shape();
+  };
+
+  auto findSpineY0Z0 = [](const TopoDS_Shape& theS) -> TopoDS_Edge {
+    TopoDS_Edge aBest;
+    double      aBestLen = -1.0;
+    for (TopExp_Explorer aEx(theS, TopAbs_EDGE); aEx.More(); aEx.Next())
+    {
+      const TopoDS_Edge aE  = TopoDS::Edge(aEx.Current());
+      const gp_Pnt      aP0 = BRep_Tool::Pnt(TopExp::FirstVertex(aE));
+      const gp_Pnt      aP1 = BRep_Tool::Pnt(TopExp::LastVertex(aE));
+      if (std::abs(aP0.Y()) < 1.e-2 && std::abs(aP1.Y()) < 1.e-2 && std::abs(aP0.Z()) < 1.e-2
+          && std::abs(aP1.Z()) < 1.e-2)
+      {
+        const double aLen = aP0.Distance(aP1);
+        if (aLen > aBestLen)
+        {
+          aBestLen = aLen;
+          aBest    = aE;
+        }
+      }
+    }
+    return aBest;
+  };
+
+  const TopoDS_Shape aSlab = BRepPrimAPI_MakeBox(gp_Pnt(-50.0, -40.0, -12.0), 140.0, 110.0, 12.0).Shape();
+  const TopoDS_Shape aBoss = BRepPrimAPI_MakeBox(gp_Pnt(0.0, -26.0, 0.0), 40.0, 26.0, 40.0).Shape();
+  const double       aDx22 = 40.0 * std::tan(22.0 * M_PI / 180.0);
+
+  auto runExpectOk = [&](const char*         theName,
+                         const TopoDS_Shape& theBase,
+                         int                 theExpFaces,
+                         double              theExpDVol) {
+    const TopoDS_Edge aSp = findSpineY0Z0(theBase);
+    ASSERT_FALSE(aSp.IsNull()) << theName;
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(theBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFil(theBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(45.0, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone()) << theName;
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid()) << theName;
+    EXPECT_TRUE(checkBopValid(aFil.Shape())) << theName;
+    EXPECT_EQ(countFaces(aFil.Shape()), theExpFaces) << theName;
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), theExpDVol, 1.5) << theName;
+  };
+
+  auto runExpectRefuse = [&](const char* theName, const TopoDS_Shape& theBase) {
+    const TopoDS_Edge aSp = findSpineY0Z0(theBase);
+    ASSERT_FALSE(aSp.IsNull()) << theName;
+    BRepFilletAPI_MakeFillet aFil(theBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(45.0, aSp);
+    aFil.Build();
+    EXPECT_FALSE(aFil.IsDone()) << theName << " should cleanly refuse";
+  };
+
+  // V21_01: Tier 1 inward 22 deg full-depth concave wing (y=50)
+  const TopoDS_Shape aWing01 =
+    makePolyExtrude({{-16.0, 0.0}, {0.0, 0.0}, {aDx22, 40.0}, {-16.0, 40.0}}, -26.0, 50.0);
+  const TopoDS_Shape aS01 =
+    unify(BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(aSlab, aBoss).Shape(), aWing01).Shape());
+  runExpectOk("V21_01_Inward_22deg_FullY50", aS01, 13, 15267.95);
+
+  // V21_04: Tier 1 outward flare 22 deg full-depth concave wing (fixes silent corruption)
+  const TopoDS_Shape aWing04 =
+    makePolyExtrude({{-30.0, 0.0}, {0.0, 0.0}, {-aDx22, 40.0}, {-30.0, 40.0}}, -26.0, 50.0);
+  const TopoDS_Shape aS04 =
+    unify(BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(aSlab, aBoss).Shape(), aWing04).Shape());
+  runExpectOk("V21_04_OutwardFlare_22deg_FullY50", aS04, 13, 18568.79);
+
+  // V21_05: Tier 1 2-face kinked concave wall (forward crease Trim)
+  const TopoDS_Shape aWing05 = makePolyExtrude(
+    {{-16.0, 0.0}, {0.0, 0.0}, {10.0, 15.0}, {14.0, 40.0}, {-16.0, 40.0}}, -26.0, 50.0);
+  const TopoDS_Shape aS05 =
+    unify(BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(aSlab, aBoss).Shape(), aWing05).Shape());
+  runExpectOk("V21_05_Kinked2Face_Concave", aS05, 14, 15872.70);
+
+  // V21_06: Tier 1 tall concave wing (H_wing=55 > H_boss=40)
+  const double       aDx55 = 55.0 * std::tan(22.0 * M_PI / 180.0);
+  const TopoDS_Shape aWing06 =
+    makePolyExtrude({{-16.0, 0.0}, {0.0, 0.0}, {aDx55, 55.0}, {-16.0, 55.0}}, -26.0, 50.0);
+  const TopoDS_Shape aS06 =
+    unify(BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(aSlab, aBoss).Shape(), aWing06).Shape());
+  runExpectOk("V21_06_TallWing_H55", aS06, 14, 15267.95);
+
+  // V21_11: Tier 2 shallow inward concave wing (y=20 < 44.72)
+  const TopoDS_Shape aWing11 =
+    makePolyExtrude({{-16.0, 0.0}, {0.0, 0.0}, {aDx22, 40.0}, {-16.0, 40.0}}, -26.0, 20.0);
+  const TopoDS_Shape aS11 =
+    unify(BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(aSlab, aBoss).Shape(), aWing11).Shape());
+  runExpectOk("V21_11_ShallowWing_Y20", aS11, 14, 15319.34);
+
+  // V21_13: Tier 2 shallow left concave wing + V1 right convex slanted boss wall
+  const TopoDS_Shape aBossRS =
+    makePolyExtrude({{0.0, 0.0}, {40.0, 0.0}, {34.0, 40.0}, {0.0, 40.0}}, -26.0, 0.0);
+  const TopoDS_Shape aS13 =
+    unify(BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(aSlab, aBossRS).Shape(), aWing11).Shape());
+  runExpectOk("V21_13_ShallowLeft_ConvexSlantRight", aS13, 14, 14494.13);
+
+  // V21_G1: Shallow outward-flaring concave wing (y=20) -> must refuse cleanly
+  const TopoDS_Shape aWingG1 =
+    makePolyExtrude({{-30.0, 0.0}, {0.0, 0.0}, {-aDx22, 40.0}, {-30.0, 40.0}}, -26.0, 20.0);
+  const TopoDS_Shape aSG1 =
+    unify(BRepAlgoAPI_Fuse(BRepAlgoAPI_Fuse(aSlab, aBoss).Shape(), aWingG1).Shape());
+  runExpectRefuse("V21_G1_ShallowOutwardFlare_Refuse", aSG1);
+
+  // V21_G5: Side wing face with through-hole inside fillet ellipse zone -> must refuse cleanly
+  const TopoDS_Shape aWingHole =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(-20.0, 10.0, 10.0), gp::DX()), 4.0, 40.0).Shape();
+  const TopoDS_Shape aSG5 = unify(BRepAlgoAPI_Cut(aS01, aWingHole).Shape());
+  runExpectRefuse("V21_G5_WingWithHole_Refuse", aSG5);
+
+  // V21_G6: Shallow concave wing + top notch (multi-span stepped cliff) -> must refuse cleanly
+  const TopoDS_Shape aNotchCut = BRepPrimAPI_MakeBox(gp_Pnt(18.0, -28.0, 30.0), 10.0, 30.0, 10.0).Shape();
+  const TopoDS_Shape aSG6      = unify(BRepAlgoAPI_Cut(aS11, aNotchCut).Shape());
+  runExpectRefuse("V21_G6_ShallowWing_PlusNotch_Refuse", aSG6);
+}
+
