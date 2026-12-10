@@ -2103,3 +2103,357 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_AcuteAngles_30_45_60_80_Matrix)
   }
 }
 
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_MidpointPolicy_SW2026_Parity_And_Fallback)
+{
+  // (a) All 6 equal-length permutations of (25, 40, 30) under default ChFi3d_CliffSelectMidpoint:
+  //     the middle segment strictly containing u_mid = 15.0 governs (matching SW 2026 G1_01..06).
+  struct PermCase
+  {
+    double D3, D2, D1;
+  };
+  const PermCase aPerms[] = {
+    {25.0, 40.0, 30.0},
+    {25.0, 30.0, 40.0},
+    {40.0, 25.0, 30.0},
+    {40.0, 30.0, 25.0},
+    {30.0, 25.0, 40.0},
+    {30.0, 40.0, 25.0},
+  };
+  for (const PermCase& aP : aPerms)
+  {
+    TopoDS_Edge  aSpine;
+    TopoDS_Shape aBase =
+      buildCustomSteppedBase(65.0, 10.0, 10.0, 10.0, aP.D3, aP.D2, aP.D1, true, aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    EXPECT_EQ(aFillet.GetCliffSelectPolicy(), ChFi3d_CliffSelectMidpoint);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "Perm failed for middle d=" << aP.D2;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+    EXPECT_TRUE(checkBopValid(aRes));
+
+    const double aExpAdd = 10.0 * expectedTrimmedArea90(60.0, aP.D2, aP.D3)
+                           + 10.0 * expectedTrimmedArea90(60.0, aP.D2, aP.D2)
+                           + 10.0 * expectedTrimmedArea90(60.0, aP.D2, aP.D1);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15)
+      << "Midpoint volume mismatch for middle d=" << aP.D2;
+  }
+
+  // (b) Progressive radii R=28 & R=35 where midpoint (d=40) is wider than d_free:
+  //     unclamped free rolling ball governs (matching SW 2026 G2_10 & G2_11).
+  for (const double aR : {28.0, 35.0})
+  {
+    TopoDS_Edge  aSpine;
+    TopoDS_Shape aBase =
+      buildCustomSteppedBase(65.0, 10.0, 10.0, 10.0, 25.0, 40.0, 30.0, true, aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(aR, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "Free-midpoint failed for R=" << aR;
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+    EXPECT_TRUE(checkBopValid(aRes));
+
+    const double aExpAdd = 10.0 * expectedTrimmedArea90(aR, aR, 25.0)
+                           + 10.0 * expectedTrimmedArea90(aR, aR, 40.0)
+                           + 10.0 * expectedTrimmedArea90(aR, aR, 30.0);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15) << "R=" << aR;
+  }
+
+  // (c) 2-segment step discontinuity at midpoint (G1_07: [25,10], [40,10]):
+  //     SW 2026 fails here, while OCCT falls back cleanly to LengthAndDist (d_gov = 40.0).
+  {
+    TopoDS_Shape aBig  = BRepPrimAPI_MakeBox(gp_Pnt(-40.0, -20.0, -4.0), 60.0, 60.0, 4.0).Shape();
+    TopoDS_Shape aWall = BRepPrimAPI_MakeBox(gp_Pnt(-20.0, 0.0, 0.0), 20.0, 20.0, 65.0).Shape();
+    BRepBuilderAPI_MakePolygon aPoly;
+    aPoly.Add(gp_Pnt(10.0, 0.0, 0.0));
+    aPoly.Add(gp_Pnt(25.0, 0.0, 0.0));
+    aPoly.Add(gp_Pnt(25.0, 10.0, 0.0));
+    aPoly.Add(gp_Pnt(40.0, 10.0, 0.0));
+    aPoly.Add(gp_Pnt(40.0, 20.0, 0.0));
+    aPoly.Add(gp_Pnt(10.0, 20.0, 0.0));
+    aPoly.Close();
+    TopoDS_Shape aTab =
+      BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aPoly.Wire()).Face(), gp_Vec(0.0, 0.0, -4.0))
+        .Shape();
+    TopoDS_Shape aFuse1 = BRepAlgoAPI_Fuse(aBig, aWall).Shape();
+    TopoDS_Shape aFuse2 = BRepAlgoAPI_Fuse(aFuse1, aTab).Shape();
+    ShapeUpgrade_UnifySameDomain aUnify(aFuse2, true, true, false);
+    aUnify.Build();
+    const TopoDS_Shape aBase  = aUnify.Shape();
+    const TopoDS_Edge  aSpine = findEdgeAtXZ(aBase, 0.0, 0.0);
+    ASSERT_FALSE(aSpine.IsNull());
+
+    GProp_GProps aBaseProps;
+    BRepGProp::VolumeProperties(aBase, aBaseProps);
+
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "Midpoint step-boundary fallback failed";
+
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+    EXPECT_TRUE(checkBopValid(aRes));
+
+    const double aExpAdd =
+      10.0 * expectedTrimmedArea90(60.0, 40.0, 25.0) + 10.0 * expectedTrimmedArea90(60.0, 40.0, 40.0);
+    GProp_GProps aResProps;
+    BRepGProp::VolumeProperties(aRes, aResProps);
+    EXPECT_NEAR(aResProps.Mass(), aBaseProps.Mass() + aExpAdd, 0.15);
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_KeepSurface_FullOverhang_R60_SWParity)
+{
+  // G4_04_R60_KeepSurface: R=60, H=65, d=(25,40,30), L=(10,10,10), BigBase=true.
+  // SolidWorks 2026 KeepSurface ignores all cliff edges (d_gov = d_free = 60.0),
+  // producing 20 faces, vol = 90109.247157 mm^3, area = 19712.952589 mm^2.
+  TopoDS_Edge  aSpine;
+  TopoDS_Shape aBase =
+    buildCustomSteppedBase(65.0, 10.0, 10.0, 10.0, 25.0, 40.0, 30.0, true, aSpine);
+  ASSERT_FALSE(aSpine.IsNull());
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+  aFillet.SetCliffSelectPolicy(ChFi3d_CliffSelectKeepSurface);
+  aFillet.Add(60.0, aSpine);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone()) << "KeepSurface full-overhang R=60 failed";
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  int aCylCount = 0;
+  for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+  {
+    if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+    {
+      ++aCylCount;
+    }
+  }
+  EXPECT_EQ(aCylCount, 1);
+
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces;
+  TopExp::MapShapes(aRes, TopAbs_FACE, aFaces);
+  EXPECT_EQ(aFaces.Extent(), 20);
+
+  GProp_GProps aBaseProps, aVolProps;
+  BRepGProp::VolumeProperties(aBase, aBaseProps);
+  BRepGProp::VolumeProperties(aRes, aVolProps);
+  // Exact added fillet volume from SolidWorks 2026 G4_04_R60_KeepSurface (90109.247157 - 69200.0).
+  const double aSwAddedVol = 90109.247157 - 69200.0;
+  EXPECT_NEAR(aVolProps.Mass() - aBaseProps.Mass(), aSwAddedVol, 0.05);
+  const double aExpAdd = 10.0 * expectedTrimmedArea90(60.0, 60.0, 25.0)
+                         + 10.0 * expectedTrimmedArea90(60.0, 60.0, 40.0)
+                         + 10.0 * expectedTrimmedArea90(60.0, 60.0, 30.0);
+  EXPECT_NEAR(aVolProps.Mass() - aBaseProps.Mass(), aExpAdd, 0.05);
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_FiveStepAlternating_PinchFloorRegularize)
+{
+  // G7_04_FiveStepAlternating: BigBase [-40,20]x[-20,50]x[-4,0], Wall [-20,0]x[0,30]x[0,65],
+  // 5-step tab [(24,6),(36,6),(20,6),(40,6),(28,6)]. Default midpoint selects d_gov=20.0
+  // (flush with BigBase right edge x=20), splitting z=0 floor at two degree-4 pinch vertices
+  // into 3 valid planar faces (26 faces total, exact SW 2026 parity).
+  TopoDS_Shape aBig  = BRepPrimAPI_MakeBox(gp_Pnt(-40.0, -20.0, -4.0), 60.0, 70.0, 4.0).Shape();
+  TopoDS_Shape aWall = BRepPrimAPI_MakeBox(gp_Pnt(-20.0, 0.0, 0.0), 20.0, 30.0, 65.0).Shape();
+
+  BRepBuilderAPI_MakePolygon aPoly;
+  aPoly.Add(gp_Pnt(10.0, 0.0, 0.0));
+  aPoly.Add(gp_Pnt(24.0, 0.0, 0.0));
+  aPoly.Add(gp_Pnt(24.0, 6.0, 0.0));
+  aPoly.Add(gp_Pnt(36.0, 6.0, 0.0));
+  aPoly.Add(gp_Pnt(36.0, 12.0, 0.0));
+  aPoly.Add(gp_Pnt(20.0, 12.0, 0.0));
+  aPoly.Add(gp_Pnt(20.0, 18.0, 0.0));
+  aPoly.Add(gp_Pnt(40.0, 18.0, 0.0));
+  aPoly.Add(gp_Pnt(40.0, 24.0, 0.0));
+  aPoly.Add(gp_Pnt(28.0, 24.0, 0.0));
+  aPoly.Add(gp_Pnt(28.0, 30.0, 0.0));
+  aPoly.Add(gp_Pnt(10.0, 30.0, 0.0));
+  aPoly.Close();
+  TopoDS_Shape aTab =
+    BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aPoly.Wire()).Face(), gp_Vec(0.0, 0.0, -4.0))
+      .Shape();
+
+  TopoDS_Shape aFuse1 = BRepAlgoAPI_Fuse(aBig, aWall).Shape();
+  TopoDS_Shape aFuse2 = BRepAlgoAPI_Fuse(aFuse1, aTab).Shape();
+  ShapeUpgrade_UnifySameDomain aUnify(aFuse2, true, true, false);
+  aUnify.Build();
+  const TopoDS_Shape aBase  = aUnify.Shape();
+  const TopoDS_Edge  aSpine = findEdgeAtXZ(aBase, 0.0, 0.0);
+  ASSERT_FALSE(aSpine.IsNull());
+
+  BRepFilletAPI_MakeFillet aFillet(aBase);
+  aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+  aFillet.Add(60.0, aSpine);
+  aFillet.Build();
+  ASSERT_TRUE(aFillet.IsDone());
+
+  const TopoDS_Shape aRes = aFillet.Shape();
+  EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+  EXPECT_TRUE(checkBopValid(aRes));
+
+  int aCylCount = 0;
+  for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+  {
+    if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+    {
+      ++aCylCount;
+    }
+  }
+  EXPECT_EQ(aCylCount, 1);
+
+  NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces;
+  TopExp::MapShapes(aRes, TopAbs_FACE, aFaces);
+  EXPECT_EQ(aFaces.Extent(), 26);
+
+  GProp_GProps aVolProps;
+  BRepGProp::VolumeProperties(aRes, aVolProps);
+  EXPECT_NEAR(aVolProps.Mass(), 65199.923249, 0.05);
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_NonTargetObstacleGuardrails)
+{
+  auto makePlateAndWall = [](const std::vector<std::pair<double, double>>& theOuter,
+                             TopoDS_Edge&                                   theOutSpine,
+                             const TopoDS_Shape&                            theCutShape = TopoDS_Shape(),
+                             const TopoDS_Shape&                            theAddShape = TopoDS_Shape()) {
+    BRepBuilderAPI_MakePolygon aPoly;
+    for (const auto& aPt : theOuter)
+    {
+      aPoly.Add(gp_Pnt(aPt.first, aPt.second, 0.0));
+    }
+    aPoly.Close();
+    TopoDS_Shape aPlate =
+      BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aPoly.Wire()).Face(), gp_Vec(0.0, 0.0, -4.0))
+        .Shape();
+    if (!theCutShape.IsNull())
+    {
+      aPlate = BRepAlgoAPI_Cut(aPlate, theCutShape).Shape();
+    }
+    TopoDS_Shape aWall  = BRepPrimAPI_MakeBox(gp_Pnt(-20.0, 0.0, 0.0), 20.0, 30.0, 65.0).Shape();
+    TopoDS_Shape aShape = BRepAlgoAPI_Fuse(aPlate, aWall).Shape();
+    if (!theAddShape.IsNull())
+    {
+      aShape = BRepAlgoAPI_Fuse(aShape, theAddShape).Shape();
+    }
+    ShapeUpgrade_UnifySameDomain aUnify(aShape, true, true, false);
+    aUnify.Build();
+    const TopoDS_Shape aRes = aUnify.Shape();
+    theOutSpine             = findEdgeAtXZ(aRes, 0.0, 0.0);
+    return aRes;
+  };
+
+  const std::vector<std::pair<double, double>> aG0Outer = {
+    {-40.0, -20.0}, {20.0, -20.0}, {20.0, 0.0},  {25.0, 0.0},  {25.0, 10.0}, {40.0, 10.0},
+    {40.0, 20.0},   {30.0, 20.0},  {30.0, 30.0}, {20.0, 30.0}, {20.0, 50.0}, {-40.0, 50.0},
+  };
+
+  // 1) G8_04: Outer-wire hook slot (exit x=24, re-enter x=30, exit x=40).
+  //    Guardrail 2 rejects re-entry x=30; midpoint selects first exit d_gov=24.0 cleanly.
+  {
+    const std::vector<std::pair<double, double>> aHookOuter = {
+      {-40.0, -20.0}, {20.0, -20.0}, {20.0, 0.0},  {24.0, 0.0},  {24.0, 20.0}, {30.0, 20.0},
+      {30.0, 0.0},    {40.0, 0.0},   {40.0, 30.0}, {20.0, 30.0}, {20.0, 50.0}, {-40.0, 50.0},
+    };
+    TopoDS_Edge              aSpine;
+    const TopoDS_Shape       aBase = makePlateAndWall(aHookOuter, aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "G8_04 outer hook should succeed at d_gov=24";
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+    EXPECT_TRUE(checkBopValid(aRes));
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+    BRepGProp::VolumeProperties(aRes, aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 30.0 * expectedTrimmedArea90(60.0, 24.0, 24.0), 0.15);
+  }
+
+  // 2) G8_07: Inner hole inside band (x in [30,36] <= d_free=60) but outside d_gov=25.0.
+  //    Guardrail 1 ignores hole for cliff selection; Guardrail 4 allows it since x_min=30 > 25.
+  {
+    const std::vector<std::pair<double, double>> aG103Outer = {
+      {-40.0, -20.0}, {20.0, -20.0}, {20.0, 0.0},  {40.0, 0.0},  {40.0, 10.0}, {25.0, 10.0},
+      {25.0, 20.0},   {30.0, 20.0},  {30.0, 30.0}, {20.0, 30.0}, {20.0, 50.0}, {-40.0, 50.0},
+    };
+    TopoDS_Shape aHole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(33.0, 5.0, -7.0), gp_Dir(0, 0, 1)), 3.0, 10.0).Shape();
+    TopoDS_Edge  aSpine;
+    const TopoDS_Shape aBase = makePlateAndWall(aG103Outer, aSpine, aHole);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "G8_07 hole outside d_gov=25 should succeed";
+    const TopoDS_Shape aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid());
+    EXPECT_TRUE(checkBopValid(aRes));
+    int aCylCount = 0;
+    for (TopExp_Explorer aFExp(aRes, TopAbs_FACE); aFExp.More(); aFExp.Next())
+    {
+      if (BRepAdaptor_Surface(TopoDS::Face(aFExp.Current()), false).GetType() == GeomAbs_Cylinder)
+      {
+        ++aCylCount;
+      }
+    }
+    EXPECT_EQ(aCylCount, 2); // 1 fillet cylinder + 1 preserved through-hole
+  }
+
+  // 3) Obstacles strictly intruding inside [0, d_gov] cleanly refuse under Guardrail 4.
+  struct RefusalCase
+  {
+    const char*                            Name;
+    std::vector<std::pair<double, double>> Outer;
+    TopoDS_Shape                           Cut;
+    TopoDS_Shape                           Add;
+  };
+  const std::vector<std::pair<double, double>> aObliqueOuter = {
+    {-40.0, -20.0}, {20.0, -20.0}, {20.0, 0.0},  {25.0, 0.0},  {25.0, 10.0},
+    {40.0, 20.0},   {40.0, 30.0},  {20.0, 30.0}, {20.0, 50.0}, {-40.0, 50.0},
+  };
+  const RefusalCase aRefusals[] = {
+    {"G8_01_InnerRectSlot", aG0Outer, BRepPrimAPI_MakeBox(gp_Pnt(10.0, 11.0, -7.0), 6.0, 8.0, 10.0).Shape(), TopoDS_Shape()},
+    {"G8_02_InnerCircleHole", aG0Outer, BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(12.0, 15.0, -7.0), gp_Dir(0, 0, 1)), 3.5, 10.0).Shape(), TopoDS_Shape()},
+    {"G8_05_ObliqueEdge", aObliqueOuter, TopoDS_Shape(), TopoDS_Shape()},
+    {"G8_06_RaisedBoss", aG0Outer, TopoDS_Shape(), BRepPrimAPI_MakeBox(gp_Pnt(32.0, 12.0, 0.0), 6.0, 6.0, 15.0).Shape()},
+  };
+  for (const RefusalCase& aRC : aRefusals)
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = makePlateAndWall(aRC.Outer, aSpine, aRC.Cut, aRC.Add);
+    ASSERT_FALSE(aSpine.IsNull()) << aRC.Name;
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(60.0, aSpine);
+    aFillet.Build();
+    EXPECT_FALSE(aFillet.IsDone()) << aRC.Name << " should cleanly refuse";
+    EXPECT_EQ(aFillet.StripeStatus(1), ChFiDS_RadiusTooLarge) << aRC.Name;
+  }
+}

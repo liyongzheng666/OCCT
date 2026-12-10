@@ -27,7 +27,8 @@ enum ChFi3d_CliffSelectPolicy
   ChFi3d_CliffSelectMinDist = 0,   //!< Closest cliff edge (min DistMin) - zero overhang.
   ChFi3d_CliffSelectMaxLength,     //!< Longest in-band cliff edge (tie-break: min DistMin).
   ChFi3d_CliffSelectLengthAndDist, //!< Multi-factor (L, d) retained fillet footprint area L * min(d, d_free) (larger d tie-break).
-  ChFi3d_CliffSelectKeepSurface    //!< Always keep unclamped free rolling ball d_free and trim overhanging walls via ov_notch (aligned with SW KeepSurface).
+  ChFi3d_CliffSelectKeepSurface,   //!< Always keep unclamped free rolling ball d_free and trim overhanging walls via ov_notch (aligned with SW KeepSurface).
+  ChFi3d_CliffSelectMidpoint       //!< Spine-midpoint seeding with LengthAndDist fallback on step boundaries (default, aligned with SW 2026).
 };
 
 #endif // _ChFi3d_OverflowMode_HeaderFile

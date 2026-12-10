@@ -33,8 +33,10 @@
 #include <TopOpeBRepDS_BuildTool.hxx>
 #include <TopOpeBRepDS_HDataStructure.hxx>
 #include <TopOpeBRepDS_ListOfShapeOn1State.hxx>
+#include <TopOpeBRepTool.hxx>
 #include <TopOpeBRepTool_ShapeExplorer.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
+#include <NCollection_DataMap.hxx>
 #include <NCollection_IndexedDataMap.hxx>
 
 // #include <DBRep.hxx>
@@ -45,6 +47,39 @@ extern bool TopOpeBRepBuild_GettraceSPS();
 // static int ifvNbFace = 0;
 // static char *name = "                 ";
 //-------------
+static bool hasPinchVertex(const TopoDS_Shape& theFace)
+{
+  for (TopExp_Explorer aExW(theFace, TopAbs_WIRE); aExW.More(); aExW.Next())
+  {
+    NCollection_DataMap<TopoDS_Shape, int, TopTools_ShapeMapHasher> aVtxCount;
+    for (TopExp_Explorer aExE(aExW.Current(), TopAbs_EDGE); aExE.More(); aExE.Next())
+    {
+      TopoDS_Vertex aVf, aVl;
+      TopExp::Vertices(TopoDS::Edge(aExE.Current()), aVf, aVl);
+      for (const TopoDS_Vertex& aV : {aVf, aVl})
+      {
+        if (aV.IsNull())
+        {
+          continue;
+        }
+        int* aCnt = aVtxCount.ChangeSeek(aV);
+        if (aCnt != nullptr)
+        {
+          if (++(*aCnt) > 2)
+          {
+            return true;
+          }
+        }
+        else
+        {
+          aVtxCount.Bind(aV, 1);
+        }
+      }
+    }
+  }
+  return false;
+}
+
 static void CorrectEdgeOrientation(TopoDS_Shape& aWire)
 {
 
@@ -506,7 +541,38 @@ void TopOpeBRepBuild_Builder::MakeFaces(const TopoDS_Shape&             aFace,
       myBuildTool.AddFaceWire(newFace, newWire);
     }
 
-    L.Append(newFace);
+    bool aRegularized = false;
+    if (hasPinchVertex(newFace) && !BRepCheck_Analyzer(newFace, false).IsValid())
+    {
+      NCollection_List<TopoDS_Shape> aRegFaces;
+      NCollection_DataMap<TopoDS_Shape, NCollection_List<TopoDS_Shape>, TopTools_ShapeMapHasher>
+        aESplits;
+      if (TopOpeBRepTool::Regularize(TopoDS::Face(newFace), aRegFaces, aESplits)
+          && aESplits.IsEmpty() && aRegFaces.Extent() > 1)
+      {
+        bool aAllValid = true;
+        for (NCollection_List<TopoDS_Shape>::Iterator aItRF(aRegFaces); aItRF.More(); aItRF.Next())
+        {
+          if (!BRepCheck_Analyzer(aItRF.Value(), false).IsValid())
+          {
+            aAllValid = false;
+            break;
+          }
+        }
+        if (aAllValid)
+        {
+          for (NCollection_List<TopoDS_Shape>::Iterator aItRF(aRegFaces); aItRF.More(); aItRF.Next())
+          {
+            L.Append(aItRF.Value());
+          }
+          aRegularized = true;
+        }
+      }
+    }
+    if (!aRegularized)
+    {
+      L.Append(newFace);
+    }
   }
 }
 

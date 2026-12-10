@@ -580,6 +580,53 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       continue;
     }
 
+    // Spine-midpoint seeding (aligned 47/48 with SolidWorks 2026):
+    //  1) Strictly inside an in-band cliff segment -> clamp to that segment (smallest DistMin if nested).
+    //  2) Strictly outside all in-band cliff segments -> unclamped free rolling ball d_free (G2_10/11, G4_01).
+    //  3) Midpoint sits directly on a step discontinuity -> fall through to LengthAndDist fallback below.
+    if (!aAnyExplicit && thePolicy == ChFi3d_CliffSelectMidpoint)
+    {
+      const double aUMid       = 0.5 * aSpineLen;
+      const double aMidTol     = std::max(10.0 * aTol, 1.e-3);
+      int          aMidIdx     = 0;
+      double       aMidDist    = RealLast();
+      bool         aTouchesMid = false;
+
+      for (int idx : aEligible)
+      {
+        const ChFi3d_CliffCandidate& aC  = thePlan.Candidates.Value(idx);
+        const double                 aU0 = aC.UFirst - aFirstPar;
+        const double                 aU1 = aC.ULast - aFirstPar;
+        if (aU0 < aUMid - aMidTol && aU1 > aUMid + aMidTol)
+        {
+          if (aC.DistMin < aMidDist - aTol)
+          {
+            aMidDist = aC.DistMin;
+            aMidIdx  = idx;
+          }
+        }
+        else if (std::abs(aU0 - aUMid) <= aMidTol || std::abs(aU1 - aUMid) <= aMidTol)
+        {
+          aTouchesMid = true;
+        }
+      }
+
+      if (aMidIdx > 0)
+      {
+        aIsClamped[s] = true;
+        aGovIdx[s]    = aMidIdx;
+        aGovDist[s]   = aMidDist;
+        continue;
+      }
+      if (!aTouchesMid)
+      {
+        aIsClamped[s] = false;
+        aGovDist[s]   = aDFree;
+        aGovIdx[s]    = aEligible.front();
+        continue;
+      }
+    }
+
     // Standard selection policies: MinDist, MaxLength, LengthAndDist (swept overflow area).
     int    aBestIdx   = aEligible.front();
     double aBestScore = -1.0;

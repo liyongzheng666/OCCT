@@ -381,6 +381,10 @@ ChFi3d_Builder::ChFi3d_Builder(const TopoDS_Shape& S, const double Ta)
     {
       setCliffSelectPolicy(ChFi3d_CliffSelectKeepSurface);
     }
+    else if (std::strcmp(aPolicyEnv, "midpoint") == 0)
+    {
+      setCliffSelectPolicy(ChFi3d_CliffSelectMidpoint);
+    }
   }
 }
 

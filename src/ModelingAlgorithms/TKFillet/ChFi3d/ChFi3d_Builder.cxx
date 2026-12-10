@@ -143,7 +143,7 @@ namespace
 {
 struct ChFi3d_CliffBuilderState
 {
-  ChFi3d_CliffSelectPolicy                   Policy = ChFi3d_CliffSelectLengthAndDist;
+  ChFi3d_CliffSelectPolicy                   Policy = ChFi3d_CliffSelectMidpoint;
   NCollection_DataMap<int, ChFi3d_CliffPlan> Plans;
 };
 
@@ -164,7 +164,7 @@ ChFi3d_CliffSelectPolicy ChFi3d_Builder::cliffSelectPolicy() const
 {
   std::lock_guard<std::mutex> aLock(cliffStateMutex());
   const auto                  aIt = cliffStateMap().find(this);
-  return (aIt != cliffStateMap().end()) ? aIt->second.Policy : ChFi3d_CliffSelectLengthAndDist;
+  return (aIt != cliffStateMap().end()) ? aIt->second.Policy : ChFi3d_CliffSelectMidpoint;
 }
 
 void ChFi3d_Builder::setCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy)
