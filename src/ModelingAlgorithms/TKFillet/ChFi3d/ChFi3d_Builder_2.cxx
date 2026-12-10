@@ -3410,10 +3410,10 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
     aTrans2 = TopAbs::Reverse(TopAbs::Compose(aTrafil2, aBase2));
   }
 
-  const double aU1First = 0.0;
-  const double aU1Last  = aSpineLen;
-  const double aU2First = 0.0;
-  const double aU2Last  = aSpineLen;
+  const double aU1First = (thePlan.CliffSide == 1) ? thePlan.CliffUFirst : thePlan.OppUFirst;
+  const double aU1Last  = (thePlan.CliffSide == 1) ? thePlan.CliffULast : thePlan.OppULast;
+  const double aU2First = (thePlan.CliffSide == 2) ? thePlan.CliffUFirst : thePlan.OppUFirst;
+  const double aU2Last  = (thePlan.CliffSide == 2) ? thePlan.CliffULast : thePlan.OppULast;
 
   theData->ChangeInterferenceOnS1().SetInterference(ChFiKPart_IndexCurveInDS(aGLinPln1, theDStr),
                                                     aTrans1,
@@ -3450,11 +3450,38 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
     thePlan.HasOverhang && !thePlan.Spans.IsEmpty()
     && thePlan.Spans.Last().Kind == ChFi3d_SpanNotchOverhang;
 
+  const bool aFirstCustomEnd =
+    !aFirstOverhang && thePlan.EndChainFirst.IsValid
+    && (thePlan.EndChainFirst.IsSlanted || thePlan.EndChainFirst.Segments.Length() >= 2);
+  const bool aLastCustomEnd =
+    !aLastOverhang && thePlan.EndChainLast.IsValid
+    && (thePlan.EndChainLast.IsSlanted || thePlan.EndChainLast.Segments.Length() >= 2);
+
+  auto setCustomCliffCP = [&](const ChFi3d_EndBoundaryChain& theCh,
+                              const gp_Pnt&                  thePt,
+                              ChFiDS_CommonPoint&            theCP) {
+    theCP.Reset();
+    theCP.SetTolerance(theTol3d);
+    if (!theCh.TopVtx.IsNull())
+    {
+      theCP.SetVertex(theCh.TopVtx);
+      theCP.SetPoint(BRep_Tool::Pnt(theCh.TopVtx));
+    }
+    else
+    {
+      theCP.SetPoint(thePt);
+    }
+  };
+
   if (aFirstOverhang && thePlan.CliffSide == 1)
   {
     theData->ChangeVertexFirstOnS1().Reset();
     theData->ChangeVertexFirstOnS1().SetPoint(thePlan.Spans.First().WallLineOrigin);
     theData->ChangeVertexFirstOnS1().SetTolerance(theTol3d);
+  }
+  else if (aFirstCustomEnd && thePlan.CliffSide == 1)
+  {
+    setCustomCliffCP(thePlan.EndChainFirst, aP1First, theData->ChangeVertexFirstOnS1());
   }
   else
   {
@@ -3468,6 +3495,10 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
       thePlan.Spans.Last().WallLineOrigin.Translated(aSpineLen * gp_Vec(aAxisCyl)));
     theData->ChangeVertexLastOnS1().SetTolerance(theTol3d);
   }
+  else if (aLastCustomEnd && thePlan.CliffSide == 1)
+  {
+    setCustomCliffCP(thePlan.EndChainLast, aP1Last, theData->ChangeVertexLastOnS1());
+  }
   else
   {
     fillCliffCommonPoint(aF1, aP1Last, aAxisCyl, aVecTransl1, aVLast, theTol3d, theData->ChangeVertexLastOnS1());
@@ -3478,6 +3509,10 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
     theData->ChangeVertexFirstOnS2().Reset();
     theData->ChangeVertexFirstOnS2().SetPoint(thePlan.Spans.First().WallLineOrigin);
     theData->ChangeVertexFirstOnS2().SetTolerance(theTol3d);
+  }
+  else if (aFirstCustomEnd && thePlan.CliffSide == 2)
+  {
+    setCustomCliffCP(thePlan.EndChainFirst, aP2First, theData->ChangeVertexFirstOnS2());
   }
   else
   {
@@ -3490,6 +3525,10 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
     theData->ChangeVertexLastOnS2().SetPoint(
       thePlan.Spans.Last().WallLineOrigin.Translated(aSpineLen * gp_Vec(aAxisCyl)));
     theData->ChangeVertexLastOnS2().SetTolerance(theTol3d);
+  }
+  else if (aLastCustomEnd && thePlan.CliffSide == 2)
+  {
+    setCustomCliffCP(thePlan.EndChainLast, aP2Last, theData->ChangeVertexLastOnS2());
   }
   else
   {

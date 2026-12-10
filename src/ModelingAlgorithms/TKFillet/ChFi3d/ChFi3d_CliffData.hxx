@@ -85,6 +85,45 @@ struct ChFi3d_RiserTransition
   TopoDS_Vertex CornerVtxRight;
 };
 
+//! One ordered edge segment in an outer-wire end-boundary chain (bottom -> top, increasing d).
+struct ChFi3d_EndBoundarySeg
+{
+  TopoDS_Edge   Edge;
+  TopoDS_Face   AdjFace;              //!< Adjacent end-wall face preserving original solid orientation.
+  TopoDS_Vertex StartVtx;             //!< Lower-d vertex along walk from spine extremity.
+  TopoDS_Vertex EndVtx;               //!< Higher-d vertex along walk.
+  double        U0                 = 0.0; //!< Unclamped u of StartVtx (rel. to aPv).
+  double        D0                 = 0.0; //!< Distance d of StartVtx from spine.
+  double        U1                 = 0.0; //!< Unclamped u of EndVtx (rel. to aPv).
+  double        D1                 = 0.0; //!< Distance d of EndVtx from spine.
+  bool          IsLine             = false;
+  bool          IsPlanarAdj        = false;
+  bool          IsConvex           = true;
+  bool          IsPerpToSupport    = true;  //!< |N_adj . N_sup| <= 1e-4 (no Y-draft skew).
+  bool          IsCoplanarWithPrev = false;
+  bool          SameFaceWithPrev   = false;
+};
+
+//! Ordered outer-wire end-boundary chain on CliffSide leaving VFirst (isFirst=true) or VLast (isFirst=false).
+struct ChFi3d_EndBoundaryChain
+{
+  bool                                        IsValid         = false;
+  bool                                        IsSlanted       = false; //!< Any active segment deviates from spine end u.
+  bool                                        IsInwardTaper   = false; //!< UAtContact moves strictly inside (0, aSpineLen).
+  bool                                        IsOutwardFlare  = false; //!< Any point or UAtContact extends outside [0, aSpineLen].
+  bool                                        IsMonotoneU     = true;  //!< True if du never reverses sign across active segments.
+  bool                                        IsCoplanarChain = true;  //!< True if all active AdjFaces share one geometric plane.
+  bool                                        ReachesContact    = false; //!< True if chain reaches aDContact.
+  bool                                        IsFullAtEnd       = false; //!< True when ReachesContact && !TopVtx.IsNull().
+  double                                      ReachDist       = 0.0;
+  double                                      UAtContact      = 0.0;   //!< Unclamped u at ReachDist (rel. to aPv).
+  double                                      UMin            = 0.0;
+  double                                      UMax            = 0.0;
+  int                                         ContactSegIdx   = 0;     //!< 1-based index of segment reaching/crossing ReachDist.
+  TopoDS_Vertex                               TopVtx;                  //!< Existing vertex at (UAtContact, ReachDist), or null.
+  NCollection_Sequence<ChFi3d_EndBoundarySeg> Segments;
+};
+
 //! Governing cliff-edge clamping & ov_notch trimming plan for a spine edge.
 struct ChFi3d_CliffPlan
 {
@@ -92,8 +131,15 @@ struct ChFi3d_CliffPlan
   bool                                         IsRadiusTooLarge = false;
   bool                                         IsClamped        = true;
   bool                                         HasOverhang      = false;
-  int                                          CliffSide        = 0; //!< 1 or 2 when active.
-  double                                       GoverningDist    = 0.0;
+  bool                                         HasSlantedEnd    = false; //!< Either end needs PerformCliffMultiFaceEndCorner.
+  bool                                         HasEndTaper       = false; //!< CliffUFirst > tol or CliffULast < aSpineLen - tol.
+  bool                                         HasEndFlare       = false; //!< CliffUFirst < -tol or CliffULast > aSpineLen + tol.
+  int                                          CliffSide         = 0;     //!< 1 or 2 when active.
+  double                                       GoverningDist     = 0.0;
+  double                                       CliffUFirst       = 0.0;   //!< Unclamped start v of cliff rail (rel. to aFirstPar).
+  double                                       CliffULast        = 0.0;   //!< Unclamped end v of cliff rail (rel. to aFirstPar).
+  double                                       OppUFirst         = 0.0;   //!< Start v of opposite tangent rail (rel. to aFirstPar).
+  double                                       OppULast          = 0.0;   //!< End v of opposite tangent rail (rel. to aFirstPar).
   gp_Pnt                                       CliffRefPoint;
   TopoDS_Edge                                  GoverningEdge;
   TopoDS_Face                                  SupportFace;
@@ -102,6 +148,8 @@ struct ChFi3d_CliffPlan
   NCollection_Sequence<ChFi3d_CliffCandidate>  Candidates;
   NCollection_Sequence<ChFi3d_CliffSpan>       Spans;
   NCollection_Sequence<ChFi3d_RiserTransition> Risers;
+  ChFi3d_EndBoundaryChain                      EndChainFirst;
+  ChFi3d_EndBoundaryChain                      EndChainLast;
 };
 
 #endif // _ChFi3d_CliffData_HeaderFile

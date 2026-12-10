@@ -13,6 +13,7 @@
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepLProp_SLProps.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_WireExplorer.hxx>
 #include <BRepTopAdaptor_FClass2d.hxx>
 #include <BRep_Tool.hxx>
 #include <ChFi3d.hxx>
@@ -21,6 +22,7 @@
 #include <ElSLib.hxx>
 #include <Extrema_ExtPC.hxx>
 #include <Geom2d_Curve.hxx>
+#include <IntAna_IntConicQuad.hxx>
 #include <IntAna_QuadQuadGeo.hxx>
 #include <NCollection_Map.hxx>
 #include <Precision.hxx>
@@ -38,6 +40,7 @@
 namespace
 {
 constexpr double THE_STEP_SIN_THRESHOLD    = 0.25881904510252074; // sin(15 deg)
+constexpr double THE_GRAZING_SIN_THRESHOLD = 0.08715574274765817; // sin(5 deg)
 
 bool isExplicitEdge(const NCollection_List<TopoDS_Edge>& theList, const TopoDS_Edge& theEdge)
 {
@@ -170,6 +173,400 @@ TopoDS_Vertex findVertexAtV(const TopoDS_Edge& theEdge,
   return aBest;
 }
 
+//! Traces an ordered outer-wire end-boundary chain on <theFs> starting at spine extremity
+//! <theVStart> and moving away from <theSpineEdge> in strictly increasing distance d along <theVt>.
+ChFi3d_EndBoundaryChain traceEndChain(const TopoDS_Wire& theOuterWire,
+                                      const TopoDS_Face& theFs,
+                                      const TopoDS_Edge& theSpineEdge,
+                                      const TopoDS_Vertex& theVStart,
+                                      const TopoDS_Vertex& theVStop,
+                                      const gp_Pnt&      thePv,
+                                      const gp_Dir&      theAxis,
+                                      const gp_Dir&      theVt,
+                                      const gp_Dir&      theNsolidS,
+                                      const gp_Pln&      thePlSup,
+                                      const ChFiDS_Map&  theEFMap,
+                                      const double       theMaxSearchD,
+                                      const bool         theIsFirst,
+                                      const double       theParTol,
+                                      const double       theBandTol,
+                                      const double       theTol3d)
+{
+  ChFi3d_EndBoundaryChain aChain;
+  if (theOuterWire.IsNull() || theVStart.IsNull() || theSpineEdge.IsNull())
+  {
+    return aChain;
+  }
+
+  TopoDS_Face aFsFwd = theFs;
+  aFsFwd.Orientation(TopAbs_FORWARD);
+
+  std::vector<TopoDS_Edge>   aEdges;
+  std::vector<TopoDS_Vertex> aStartVtxs;
+  for (BRepTools_WireExplorer aWEx(theOuterWire, aFsFwd); aWEx.More(); aWEx.Next())
+  {
+    const TopoDS_Edge& aE = aWEx.Current();
+    if (BRep_Tool::Degenerated(aE))
+    {
+      continue;
+    }
+    aEdges.push_back(aE);
+    aStartVtxs.push_back(aWEx.CurrentVertex());
+  }
+
+  const int aM = static_cast<int>(aEdges.size());
+  if (aM < 3)
+  {
+    return aChain;
+  }
+
+  int aSpineIdx = -1;
+  for (int i = 0; i < aM; ++i)
+  {
+    if (aEdges[i].IsSame(theSpineEdge))
+    {
+      aSpineIdx = i;
+      break;
+    }
+  }
+  if (aSpineIdx < 0)
+  {
+    // Spine edge is on an inner wire (e.g., boss on large base plate): not an outer-wire end chain.
+    return aChain;
+  }
+
+  TopoDS_Vertex aVs1, aVs2;
+  TopExp::Vertices(aEdges[aSpineIdx], aVs1, aVs2);
+  const TopoDS_Vertex aSpineWireStart = aStartVtxs[aSpineIdx];
+  const TopoDS_Vertex aSpineWireEnd   = aSpineWireStart.IsSame(aVs1) ? aVs2 : aVs1;
+
+  int aDir = 0;
+  if (aSpineWireStart.IsSame(theVStart))
+  {
+    aDir = -1;
+  }
+  else if (aSpineWireEnd.IsSame(theVStart))
+  {
+    aDir = +1;
+  }
+  else
+  {
+    return aChain;
+  }
+
+  const double aSignU = theIsFirst ? 1.0 : -1.0;
+  TopoDS_Vertex aCurV = theVStart;
+  double        aUMin = gp_Vec(thePv, BRep_Tool::Pnt(theVStart)).Dot(gp_Vec(theAxis));
+  double        aUMax = aUMin;
+
+  for (int aStep = 1; aStep < aM; ++aStep)
+  {
+    const int          aIdx = (aSpineIdx + aStep * aDir + aM * 4) % aM;
+    const TopoDS_Edge& aE   = aEdges[aIdx];
+
+    TopoDS_Vertex aVa, aVb;
+    TopExp::Vertices(aE, aVa, aVb);
+    TopoDS_Vertex aNextV;
+    if (aCurV.IsSame(aVa))
+    {
+      aNextV = aVb;
+    }
+    else if (aCurV.IsSame(aVb))
+    {
+      aNextV = aVa;
+    }
+    else
+    {
+      break;
+    }
+
+    if (!theVStop.IsNull() && aNextV.IsSame(theVStop))
+    {
+      break;
+    }
+
+    const gp_Pnt aP0 = BRep_Tool::Pnt(aCurV);
+    const gp_Pnt aP1 = BRep_Tool::Pnt(aNextV);
+    const double aU0 = gp_Vec(thePv, aP0).Dot(gp_Vec(theAxis));
+    const double aD0 = gp_Vec(thePv, aP0).Dot(gp_Vec(theVt));
+    const double aU1 = gp_Vec(thePv, aP1).Dot(gp_Vec(theAxis));
+    const double aD1 = gp_Vec(thePv, aP1).Dot(gp_Vec(theVt));
+
+    BRepAdaptor_Curve aBC(aE);
+    const double      aEf = aBC.FirstParameter();
+    const double      aEl = aBC.LastParameter();
+    if (aEl - aEf <= Precision::PConfusion())
+    {
+      break;
+    }
+    const double aWalkSign =
+      (aBC.Value(aEf).SquareDistance(aP0) <= aBC.Value(aEl).SquareDistance(aP0)) ? 1.0 : -1.0;
+
+    constexpr int aNbSamples = 9;
+    double        aDMin = RealLast(), aDMax = RealFirst();
+    double        aSegUMin = std::min(aU0, aU1), aSegUMax = std::max(aU0, aU1);
+    double        aMaxKappa = 0.0;
+    double        aMinSlopeD = RealLast();
+    for (int j = 0; j < aNbSamples; ++j)
+    {
+      const double aT = aEf + (aEl - aEf) * (static_cast<double>(j) / (aNbSamples - 1));
+      gp_Pnt       aPt;
+      gp_Vec       aTg;
+      aBC.D1(aT, aPt, aTg);
+      const gp_Vec aRel(thePv, aPt);
+      const double aU = aRel.Dot(gp_Vec(theAxis));
+      const double aD = aRel.Dot(gp_Vec(theVt));
+      aDMin           = std::min(aDMin, aD);
+      aDMax           = std::max(aDMax, aD);
+      aSegUMin        = std::min(aSegUMin, aU);
+      aSegUMax        = std::max(aSegUMax, aU);
+      if (aTg.SquareMagnitude() > Precision::SquareConfusion())
+      {
+        const gp_Dir aDirTg(aTg);
+        aMaxKappa  = std::max(aMaxKappa, std::abs(aDirTg.Dot(theAxis)));
+        aMinSlopeD = std::min(aMinSlopeD, aWalkSign * aDirTg.Dot(theVt));
+      }
+    }
+
+    // Require strict upward climb in d along the end-boundary chain.
+    if (aD1 <= aD0 + theParTol || aMinSlopeD <= 1.e-3)
+    {
+      break;
+    }
+
+    // Locate outer adjacent face preserving original solid orientation from theEFMap.
+    TopoDS_Face aFOuter;
+    if (theEFMap.Contains(aE))
+    {
+      for (NCollection_List<TopoDS_Shape>::Iterator aItF(theEFMap(aE)); aItF.More(); aItF.Next())
+      {
+        const TopoDS_Face& aCandF = TopoDS::Face(aItF.Value());
+        if (!aCandF.IsSame(theFs))
+        {
+          aFOuter = aCandF;
+          break;
+        }
+      }
+    }
+    if (!aFOuter.IsNull() && ChFi3d::IsTangentFaces(aE, theFs, aFOuter))
+    {
+      break;
+    }
+
+    gp_Vec aVIntoSup;
+    if (!computeInwardVecOnFace(aE, theFs, aVIntoSup))
+    {
+      break;
+    }
+
+    // End-boundary analogue of Guardrail 2: interior of support face must lie on +u (First) or -u (Last).
+    if (aVIntoSup.Dot(aSignU * gp_Vec(theAxis)) <= 1.e-3)
+    {
+      break;
+    }
+
+    // V1 convexity classification: end-wall face must fold into the solid (convex receding wall).
+    bool aIsConvex = true;
+    if (!aFOuter.IsNull())
+    {
+      gp_Vec aVIntoOuter;
+      if (computeInwardVecOnFace(aE, aFOuter, aVIntoOuter))
+      {
+        aIsConvex = (aVIntoOuter.Dot(gp_Vec(theNsolidS)) < -1.e-3);
+      }
+    }
+    if (!aIsConvex && aMaxKappa > THE_STEP_SIN_THRESHOLD)
+    {
+      break;
+    }
+
+    ChFi3d_EndBoundarySeg aSeg;
+    aSeg.Edge             = aE;
+    aSeg.AdjFace          = aFOuter;
+    aSeg.StartVtx         = aCurV;
+    aSeg.EndVtx           = aNextV;
+    aSeg.U0               = aU0;
+    aSeg.D0               = aD0;
+    aSeg.U1               = aU1;
+    aSeg.D1               = aD1;
+    aSeg.IsLine           = (aBC.GetType() == GeomAbs_Line);
+    aSeg.IsConvex         = aIsConvex;
+    aSeg.IsPlanarAdj = (!aFOuter.IsNull() && BRepAdaptor_Surface(aFOuter, false).GetType() == GeomAbs_Plane);
+    if (aSeg.IsPlanarAdj)
+    {
+      const gp_Pln aPlAdj  = BRepAdaptor_Surface(aFOuter, false).Plane();
+      aSeg.IsPerpToSupport = (std::abs(aPlAdj.Axis().Direction().Dot(thePlSup.Axis().Direction())) <= 1.e-4);
+    }
+    if (!aChain.Segments.IsEmpty())
+    {
+      const ChFi3d_EndBoundarySeg& aPrev = aChain.Segments.Last();
+      aSeg.SameFaceWithPrev              = (!aFOuter.IsNull() && !aPrev.AdjFace.IsNull()
+                               && aFOuter.IsSame(aPrev.AdjFace));
+      if (aSeg.SameFaceWithPrev)
+      {
+        aSeg.IsCoplanarWithPrev = true;
+      }
+      else if (aSeg.IsPlanarAdj && aPrev.IsPlanarAdj)
+      {
+        const gp_Pln aPlPrev = BRepAdaptor_Surface(aPrev.AdjFace, false).Plane();
+        const gp_Pln aPlCurr = BRepAdaptor_Surface(aFOuter, false).Plane();
+        aSeg.IsCoplanarWithPrev =
+          (std::abs(aPlPrev.Axis().Direction().Dot(aPlCurr.Axis().Direction())) > 1.0 - 1.e-5
+           && aPlPrev.Distance(aP1) <= std::max(theParTol, 10.0 * theTol3d));
+      }
+    }
+
+    aChain.Segments.Append(aSeg);
+    aUMin = std::min(aUMin, aSegUMin);
+    aUMax = std::max(aUMax, aSegUMax);
+    aCurV = aNextV;
+
+    if (aD1 >= theMaxSearchD + theBandTol)
+    {
+      break;
+    }
+  }
+
+  aChain.IsValid = !aChain.Segments.IsEmpty();
+  aChain.UMin    = aUMin;
+  aChain.UMax    = aUMax;
+  return aChain;
+}
+
+//! Clips a raw end-boundary chain to distance <theDContact> and computes summary flags.
+ChFi3d_EndBoundaryChain clipEndChainToDist(const ChFi3d_EndBoundaryChain& theRaw,
+                                           const double                   theDContact,
+                                           const double                   theSpineEndU,
+                                           const bool                     theIsFirst,
+                                           const double                   theSpanTol)
+{
+  ChFi3d_EndBoundaryChain aOut;
+  if (!theRaw.IsValid || theRaw.Segments.IsEmpty())
+  {
+    return aOut;
+  }
+
+  aOut.IsValid = true;
+  for (int i = 1; i <= theRaw.Segments.Length(); ++i)
+  {
+    ChFi3d_EndBoundarySeg aSeg = theRaw.Segments.Value(i);
+    if (aSeg.D1 <= theDContact - theSpanTol)
+    {
+      aOut.Segments.Append(aSeg);
+      continue;
+    }
+    if (aSeg.D0 < theDContact + theSpanTol && aSeg.D1 >= theDContact - theSpanTol)
+    {
+      if (std::abs(aSeg.D1 - theDContact) <= theSpanTol)
+      {
+        aOut.Segments.Append(aSeg);
+        aOut.UAtContact     = aSeg.U1;
+        aOut.ReachDist      = aSeg.D1;
+        aOut.TopVtx         = aSeg.EndVtx;
+        aOut.IsFullAtEnd    = !aSeg.EndVtx.IsNull();
+        aOut.ReachesContact = true;
+        aOut.ContactSegIdx  = aOut.Segments.Length();
+      }
+      else
+      {
+        const double aFrac  = (theDContact - aSeg.D0) / (aSeg.D1 - aSeg.D0);
+        const double aUCross = aSeg.U0 + aFrac * (aSeg.U1 - aSeg.U0);
+        aSeg.U1             = aUCross;
+        aSeg.D1             = theDContact;
+        aOut.Segments.Append(aSeg);
+        aOut.UAtContact     = aUCross;
+        aOut.ReachDist      = theDContact;
+        aOut.TopVtx         = TopoDS_Vertex();
+        aOut.IsFullAtEnd    = false;
+        aOut.ReachesContact = true;
+        aOut.ContactSegIdx  = aOut.Segments.Length();
+      }
+      break;
+    }
+    break;
+  }
+
+  if (aOut.Segments.IsEmpty())
+  {
+    aOut.IsValid = false;
+    return aOut;
+  }
+
+  if (!aOut.ReachesContact)
+  {
+    const ChFi3d_EndBoundarySeg& aLast = aOut.Segments.Last();
+    aOut.ReachDist                     = aLast.D1;
+    aOut.UAtContact                    = aLast.U1;
+    aOut.TopVtx                        = aLast.EndVtx;
+    aOut.IsFullAtEnd                   = false;
+    aOut.ContactSegIdx                 = aOut.Segments.Length();
+  }
+
+  double aUMin         = theSpineEndU;
+  double aUMax         = theSpineEndU;
+  bool   aHasPosDu     = false;
+  bool   aHasNegDu     = false;
+  aOut.IsSlanted       = false;
+  aOut.IsCoplanarChain = true;
+
+  for (int i = 1; i <= aOut.Segments.Length(); ++i)
+  {
+    const ChFi3d_EndBoundarySeg& aS = aOut.Segments.Value(i);
+    aUMin                           = std::min(aUMin, std::min(aS.U0, aS.U1));
+    aUMax                           = std::max(aUMax, std::max(aS.U0, aS.U1));
+    if (std::abs(aS.U0 - theSpineEndU) > theSpanTol || std::abs(aS.U1 - theSpineEndU) > theSpanTol)
+    {
+      aOut.IsSlanted = true;
+    }
+    const double aDu = aS.U1 - aS.U0;
+    if (aDu > theSpanTol)
+    {
+      aHasPosDu = true;
+    }
+    else if (aDu < -theSpanTol)
+    {
+      aHasNegDu = true;
+    }
+    if (i >= 2 && !aS.IsCoplanarWithPrev)
+    {
+      aOut.IsCoplanarChain = false;
+    }
+  }
+
+  aOut.UMin              = aUMin;
+  aOut.UMax              = aUMax;
+  aOut.IsMonotoneU       = !(aHasPosDu && aHasNegDu);
+  aOut.IsInwardTaper     = theIsFirst ? (aOut.UAtContact > theSpanTol)
+                                      : (aOut.UAtContact < theSpineEndU - theSpanTol);
+  aOut.IsOutwardFlare    = theIsFirst ? (aUMin < -theSpanTol) : (aUMax > theSpineEndU + theSpanTol);
+  return aOut;
+}
+
+//! Resolves ordered start/end vertices of elementary spine edge <theIEdge> along <theAxis>.
+void getElementarySpineVertices(const occ::handle<ChFiDS_Spine>& theSpine,
+                                const int                        theIEdge,
+                                const gp_Pnt&                    thePStart,
+                                const gp_Dir&                    theAxis,
+                                TopoDS_Vertex&                   theVStart,
+                                TopoDS_Vertex&                   theVEnd)
+{
+  const TopoDS_Edge aSpE = theSpine->Edges(theIEdge);
+  TopoDS_Vertex     aVa, aVb;
+  TopExp::Vertices(aSpE, aVa, aVb);
+  const double aUa = gp_Vec(thePStart, BRep_Tool::Pnt(aVa)).Dot(gp_Vec(theAxis));
+  const double aUb = gp_Vec(thePStart, BRep_Tool::Pnt(aVb)).Dot(gp_Vec(theAxis));
+  if (aUa <= aUb)
+  {
+    theVStart = aVa;
+    theVEnd   = aVb;
+  }
+  else
+  {
+    theVStart = aVb;
+    theVEnd   = aVa;
+  }
+}
+
 } // namespace
 
 //=================================================================================================
@@ -261,8 +658,15 @@ bool ChFi3d_CliffEdgeFinder::FindCandidates(const occ::handle<ChFiDS_Spine>&    
   const double aBandTol = std::max(10.0 * theTol3d, 1.e-3);
   const double aParTol  = std::max(10.0 * theTol3d, 1.e-2);
 
-  const TopoDS_Vertex aVFirst = theSpine->FirstVertex();
-  const TopoDS_Vertex aVLast  = theSpine->LastVertex();
+  const TopoDS_Vertex                  aVFirst    = theSpine->FirstVertex();
+  const TopoDS_Vertex                  aVLast     = theSpine->LastVertex();
+  const TopoDS_Edge                    aSpineEdge = theSpine->Edges(theIEdge);
+  TopoDS_Vertex                        aVEdgeStart, aVEdgeEnd;
+  getElementarySpineVertices(theSpine, theIEdge, aPStart, aAxis, aVEdgeStart, aVEdgeEnd);
+  const bool aAtSpineFirst =
+    !theSpine->IsPeriodic() && theIEdge == 1 && !aVFirst.IsNull() && aVEdgeStart.IsSame(aVFirst);
+  const bool aAtSpineLast = !theSpine->IsPeriodic() && theIEdge == theSpine->NbEdges()
+                            && !aVLast.IsNull() && aVEdgeEnd.IsSame(aVLast);
 
   const NCollection_List<TopoDS_Edge>& aExpEdges  = theSpine->CliffEdges();
   const TopoDS_Face                    aFaces[2]  = {theHS1->Face(), theHS2->Face()};
@@ -283,6 +687,86 @@ bool ChFi3d_CliffEdgeFinder::FindCandidates(const occ::handle<ChFiDS_Spine>&    
     {
       aOuterEdges.Add(aExOW.Current());
     }
+
+    // Expand max search distance if explicit cliff edges on aFs lie beyond aDFree.
+    double aMaxSearchD = aDFree;
+    if (!aExpEdges.IsEmpty())
+    {
+      for (TopExp_Explorer aExExp(aFs, TopAbs_EDGE); aExExp.More(); aExExp.Next())
+      {
+        const TopoDS_Edge& aEe = TopoDS::Edge(aExExp.Current());
+        if (!BRep_Tool::Degenerated(aEe) && isExplicitEdge(aExpEdges, aEe))
+        {
+          TopoDS_Vertex aVe1, aVe2;
+          TopExp::Vertices(aEe, aVe1, aVe2);
+          if (!aVe1.IsNull())
+          {
+            aMaxSearchD = std::max(aMaxSearchD, gp_Vec(aPv, BRep_Tool::Pnt(aVe1)).Dot(gp_Vec(aVt)));
+          }
+          if (!aVe2.IsNull())
+          {
+            aMaxSearchD = std::max(aMaxSearchD, gp_Vec(aPv, BRep_Tool::Pnt(aVe2)).Dot(gp_Vec(aVt)));
+          }
+        }
+      }
+    }
+
+    // Trace ordered outer-wire end-boundary chains (returns invalid immediately if spine is on inner wire).
+    const ChFi3d_EndBoundaryChain aEndFirst =
+      aAtSpineFirst ? traceEndChain(aOuterWire,
+                                    aFs,
+                                    aSpineEdge,
+                                    aVFirst,
+                                    aVLast,
+                                    aPv,
+                                    aAxis,
+                                    aVt,
+                                    aNsolidS,
+                                    aPlanes[aSide],
+                                    theEFMap,
+                                    aMaxSearchD,
+                                    true,
+                                    aParTol,
+                                    aBandTol,
+                                    theTol3d)
+                    : ChFi3d_EndBoundaryChain();
+    const ChFi3d_EndBoundaryChain aEndLast =
+      aAtSpineLast ? traceEndChain(aOuterWire,
+                                   aFs,
+                                   aSpineEdge,
+                                   aVLast,
+                                   aVFirst,
+                                   aPv,
+                                   aAxis,
+                                   aVt,
+                                   aNsolidS,
+                                   aPlanes[aSide],
+                                   theEFMap,
+                                   aMaxSearchD,
+                                   false,
+                                   aParTol,
+                                   aBandTol,
+                                   theTol3d)
+                   : ChFi3d_EndBoundaryChain();
+
+    NCollection_Map<TopoDS_Shape, TopTools_ShapeMapHasher> aEndChainEdges;
+    if (aEndFirst.IsValid)
+    {
+      for (int i = 1; i <= aEndFirst.Segments.Length(); ++i)
+      {
+        aEndChainEdges.Add(aEndFirst.Segments.Value(i).Edge);
+      }
+    }
+    if (aEndLast.IsValid)
+    {
+      for (int i = 1; i <= aEndLast.Segments.Length(); ++i)
+      {
+        aEndChainEdges.Add(aEndLast.Segments.Value(i).Edge);
+      }
+    }
+
+    const double aScanUMin = std::min(0.0, aEndFirst.IsValid ? aEndFirst.UMin : 0.0);
+    const double aScanUMax = std::max(aSpineLen, aEndLast.IsValid ? aEndLast.UMax : aSpineLen);
 
     for (TopExp_Explorer aEx(aFs, TopAbs_EDGE); aEx.More(); aEx.Next())
     {
@@ -326,10 +810,10 @@ bool ChFi3d_CliffEdgeFinder::FindCandidates(const occ::handle<ChFiDS_Spine>&    
         }
       }
 
-      // Check overlap with spine interval and positive fillet side.
+      // Check overlap with expanded spine interval and positive fillet side.
       if (!aIsExplicit)
       {
-        if (aUMax < -aBandTol || aUMin > aSpineLen + aBandTol)
+        if (aUMax < aScanUMin - aBandTol || aUMin > aScanUMax + aBandTol)
         {
           continue;
         }
@@ -359,6 +843,10 @@ bool ChFi3d_CliffEdgeFinder::FindCandidates(const occ::handle<ChFiDS_Spine>&    
       {
         aKind = ChFi3d_EdgeSmooth;
       }
+      else if (!aIsExplicit && aEndChainEdges.Contains(aE))
+      {
+        aKind = ChFi3d_EdgeBoundaryEnd;
+      }
       else if (aMaxKappa <= THE_STEP_SIN_THRESHOLD)
       {
         TopoDS_Vertex aVa, aVb;
@@ -375,8 +863,8 @@ bool ChFi3d_CliffEdgeFinder::FindCandidates(const occ::handle<ChFiDS_Spine>&    
       }
       else
       {
-        // Exclude longitudinal edges that lie strictly outside [0, aSpineLen] and only kiss an endpoint.
-        const double aOverlapLen = std::min(aSpineLen, aUMax) - std::max(0.0, aUMin);
+        // Exclude longitudinal edges that lie strictly outside [aScanUMin, aScanUMax] and only kiss an endpoint.
+        const double aOverlapLen = std::min(aScanUMax, aUMax) - std::max(aScanUMin, aUMin);
         if (!aIsExplicit && aOverlapLen <= aBandTol)
         {
           continue;
@@ -620,10 +1108,24 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       }
       if (!aTouchesMid)
       {
-        aIsClamped[s] = false;
-        aGovDist[s]   = aDFree;
-        aGovIdx[s]    = aEligible.front();
-        continue;
+        // Only choose unclamped free rolling ball if (u_mid, d_free) truly lies inside support face
+        // (avoids false unclamped selection when strong inward taper makes x_TFL > W/2).
+        TopoDS_Face aFsMidFwd = (s == 0) ? theHS1->Face() : theHS2->Face();
+        aFsMidFwd.Orientation(TopAbs_FORWARD);
+        const gp_Pln& aPlMid = (s == 0) ? aPl1 : aPl2;
+        const gp_Dir& aVtMid = (s == 0) ? aVecTransl1 : aVecTransl2;
+        const gp_Pnt  aPMidFree =
+          aPv.Translated(aUMid * gp_Vec(aAxis) + std::max(aTol, aDFree - aTol) * gp_Vec(aVtMid));
+        double aUm = 0.0, aVm = 0.0;
+        ElSLib::PlaneParameters(aPlMid.Position(), aPMidFree, aUm, aVm);
+        BRepTopAdaptor_FClass2d aMidClass(aFsMidFwd, std::max(theTol3d, 1.e-5));
+        if (aMidClass.Perform(gp_Pnt2d(aUm, aVm)) != TopAbs_OUT)
+        {
+          aIsClamped[s] = false;
+          aGovDist[s]   = aDFree;
+          aGovIdx[s]    = aEligible.front();
+          continue;
+        }
       }
     }
 
@@ -695,7 +1197,67 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   const gp_Dir      aNormals[2] = {aD1, aD2};
   const gp_Dir      aTrans[2]   = {aVecTransl1, aVecTransl2};
 
-  auto checkSideClamping = [&](const int theSide, gp_Pnt& theOutRefPt) -> bool {
+  // Trace raw outer-wire end chains for both sides so checkSideClamping and Stage 3 share them.
+  const TopoDS_Vertex aVFirstBp    = theSpine->FirstVertex();
+  const TopoDS_Vertex aVLastBp     = theSpine->LastVertex();
+  const TopoDS_Edge   aSpineEdgeBp = theSpine->Edges(theIEdge);
+  TopoDS_Vertex       aVEdgeStartBp, aVEdgeEndBp;
+  getElementarySpineVertices(theSpine, theIEdge, aPStart, aAxis, aVEdgeStartBp, aVEdgeEndBp);
+  const bool aAtFirstBp =
+    !theSpine->IsPeriodic() && theIEdge == 1 && !aVFirstBp.IsNull() && aVEdgeStartBp.IsSame(aVFirstBp);
+  const bool aAtLastBp = !theSpine->IsPeriodic() && theIEdge == theSpine->NbEdges()
+                         && !aVLastBp.IsNull() && aVEdgeEndBp.IsSame(aVLastBp);
+  const double aBandTolBp = std::max(10.0 * theTol3d, 1.e-3);
+  const double aParTolBp  = std::max(10.0 * theTol3d, 1.e-2);
+
+  ChFi3d_EndBoundaryChain aRawEndFirst[2];
+  ChFi3d_EndBoundaryChain aRawEndLast[2];
+  for (int s = 0; s < 2; ++s)
+  {
+    const TopoDS_Wire aOW      = BRepTools::OuterWire(aFaces[s]);
+    const gp_Dir      aNsolidS = computePlanarSolidNormal(aPlanes[s], aFaces[s]);
+    const double      aMaxD    = std::max(aDFree, (aGovIdx[s] > 0) ? aGovDist[s] : aDFree);
+    if (aAtFirstBp)
+    {
+      aRawEndFirst[s] = traceEndChain(aOW,
+                                      aFaces[s],
+                                      aSpineEdgeBp,
+                                      aVFirstBp,
+                                      aVLastBp,
+                                      aPv,
+                                      aAxis,
+                                      aTrans[s],
+                                      aNsolidS,
+                                      aPlanes[s],
+                                      theEFMap,
+                                      aMaxD,
+                                      true,
+                                      aParTolBp,
+                                      aBandTolBp,
+                                      theTol3d);
+    }
+    if (aAtLastBp)
+    {
+      aRawEndLast[s] = traceEndChain(aOW,
+                                     aFaces[s],
+                                     aSpineEdgeBp,
+                                     aVLastBp,
+                                     aVFirstBp,
+                                     aPv,
+                                     aAxis,
+                                     aTrans[s],
+                                     aNsolidS,
+                                     aPlanes[s],
+                                     theEFMap,
+                                     aMaxD,
+                                     false,
+                                     aParTolBp,
+                                     aBandTolBp,
+                                     theTol3d);
+    }
+  }
+
+  auto checkSideClamping = [&](const int theSide, gp_Pnt& theOutRefPt, double& theOppU0, double& theOppU1) -> bool {
     const double aDContact = aGovDist[theSide];
     const int    aOpp      = 1 - theSide;
     theOutRefPt            = aPv.Translated(aDContact * gp_Vec(aTrans[theSide]));
@@ -712,6 +1274,47 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     const double aDeltaS = std::sqrt(2.0 * aDPerp * theRadius - aDPerp * aDPerp);
     const gp_Pnt aPOpp0  = aQ.Translated(aDeltaS * gp_Vec(aTrans[aOpp]));
 
+    theOppU0 = 0.0;
+    theOppU1 = aSpineLen;
+    if (aRawEndFirst[theSide].IsValid && !aRawEndFirst[theSide].Segments.IsEmpty())
+    {
+      const ChFi3d_EndBoundarySeg& aSeg0 = aRawEndFirst[theSide].Segments.Value(1);
+      if (aSeg0.IsPlanarAdj && !aSeg0.IsPerpToSupport)
+      {
+        const gp_Pln aPlEnd = BRepAdaptor_Surface(aSeg0.AdjFace, false).Plane();
+        if (std::abs(aPlEnd.Axis().Direction().Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
+        {
+          return false; // Constraint 3: grazing end-wall plane
+        }
+        IntAna_IntConicQuad aInt(gp_Lin(aPOpp0, aAxis), aPlEnd, Precision::Angular(), Precision::Confusion());
+        if (aInt.IsDone() && !aInt.IsParallel() && aInt.NbPoints() >= 1)
+        {
+          theOppU0 = aInt.ParamOnConic(1);
+        }
+      }
+    }
+    if (aRawEndLast[theSide].IsValid && !aRawEndLast[theSide].Segments.IsEmpty())
+    {
+      const ChFi3d_EndBoundarySeg& aSeg0 = aRawEndLast[theSide].Segments.Value(1);
+      if (aSeg0.IsPlanarAdj && !aSeg0.IsPerpToSupport)
+      {
+        const gp_Pln aPlEnd = BRepAdaptor_Surface(aSeg0.AdjFace, false).Plane();
+        if (std::abs(aPlEnd.Axis().Direction().Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
+        {
+          return false; // Constraint 3: grazing end-wall plane
+        }
+        IntAna_IntConicQuad aInt(gp_Lin(aPOpp0, aAxis), aPlEnd, Precision::Angular(), Precision::Confusion());
+        if (aInt.IsDone() && !aInt.IsParallel() && aInt.NbPoints() >= 1)
+        {
+          theOppU1 = aInt.ParamOnConic(1);
+        }
+      }
+    }
+    if (theOppU0 >= theOppU1 - aTol)
+    {
+      return false; // Constraint 4: bottom tangent line collision
+    }
+
     TopoDS_Face aFOppFwd = aFaces[aOpp];
     aFOppFwd.Orientation(TopAbs_FORWARD);
     const double            aClassTol = std::max(theTol3d, 1.e-5);
@@ -720,7 +1323,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     constexpr int aNbCheck = 9;
     for (int k = 0; k < aNbCheck; ++k)
     {
-      const double aT = aSpineLen * (static_cast<double>(k) / (aNbCheck - 1));
+      const double aT = theOppU0 + (theOppU1 - theOppU0) * (static_cast<double>(k) / (aNbCheck - 1));
       const gp_Pnt aP = aPOpp0.Translated(aT * gp_Vec(aAxis));
       ElSLib::PlaneParameters(aPlanes[aOpp].Position(), aP, aU, aV);
       const TopAbs_State aSt = aClassifier.Perform(gp_Pnt2d(aU, aV));
@@ -733,8 +1336,10 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   };
 
   gp_Pnt     aRefPt[2];
-  const bool aFits1 = aHas1 ? checkSideClamping(0, aRefPt[0]) : false;
-  const bool aFits2 = aHas2 ? checkSideClamping(1, aRefPt[1]) : false;
+  double     aOppU0Arr[2] = {0.0, 0.0};
+  double     aOppU1Arr[2] = {aSpineLen, aSpineLen};
+  const bool aFits1 = aHas1 ? checkSideClamping(0, aRefPt[0], aOppU0Arr[0], aOppU1Arr[0]) : false;
+  const bool aFits2 = aHas2 ? checkSideClamping(1, aRefPt[1], aOppU0Arr[1], aOppU1Arr[1]) : false;
 
   thePlan.IsActive = true;
   int aChosen      = -1;
@@ -816,9 +1421,39 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   const double aDContact   = thePlan.GoverningDist;
   const double aSpanTol    = std::max(10.0 * theTol3d, 1.e-3);
 
+  thePlan.OppUFirst = aOppU0Arr[aChosen];
+  thePlan.OppULast  = aOppU1Arr[aChosen];
+
+  // Clip outer-wire end chains on CliffSide to aDContact (Option B: active cliff-rail domain).
+  thePlan.EndChainFirst = clipEndChainToDist(aRawEndFirst[aChosen], aDContact, 0.0, true, aSpanTol);
+  thePlan.EndChainLast =
+    clipEndChainToDist(aRawEndLast[aChosen], aDContact, aSpineLen, false, aSpanTol);
+
+  thePlan.CliffUFirst =
+    thePlan.EndChainFirst.IsValid ? thePlan.EndChainFirst.UAtContact : 0.0;
+  thePlan.CliffULast =
+    thePlan.EndChainLast.IsValid ? thePlan.EndChainLast.UAtContact : aSpineLen;
+  thePlan.HasEndTaper =
+    (thePlan.CliffUFirst > aSpanTol || thePlan.CliffULast < aSpineLen - aSpanTol);
+  thePlan.HasEndFlare =
+    (thePlan.CliffUFirst < -aSpanTol || thePlan.CliffULast > aSpineLen + aSpanTol);
+  const bool aFirstNeedsCustom =
+    thePlan.EndChainFirst.IsValid
+    && (thePlan.EndChainFirst.IsSlanted || thePlan.EndChainFirst.Segments.Length() >= 2);
+  const bool aLastNeedsCustom =
+    thePlan.EndChainLast.IsValid
+    && (thePlan.EndChainLast.IsSlanted || thePlan.EndChainLast.Segments.Length() >= 2);
+  thePlan.HasSlantedEnd = (aFirstNeedsCustom || aLastNeedsCustom);
+
   // Guardrail 4: Reject if any non-cliff obstacle on the support face (inner hole/slot,
   // raised boss, re-entry hook wall, or oblique/curved outer wall) intrudes strictly
-  // inside the swept fillet footprint [0, aSpineLen] x [0, aDContact].
+  // inside the swept fillet footprint [aEnvMin, aEnvMax] x [0, aDContact].
+  const double aEnvMin = std::min(
+    0.0,
+    std::min(thePlan.OppUFirst, thePlan.EndChainFirst.IsValid ? thePlan.EndChainFirst.UMin : 0.0));
+  const double aEnvMax = std::max(
+    aSpineLen,
+    std::max(thePlan.OppULast, thePlan.EndChainLast.IsValid ? thePlan.EndChainLast.UMax : aSpineLen));
   for (int i = 1; i <= thePlan.Candidates.Length(); ++i)
   {
     const ChFi3d_CliffCandidate& aC = thePlan.Candidates.Value(i);
@@ -826,13 +1461,60 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     {
       continue;
     }
-    const double aV0 = std::max(0.0, aC.RawUFirst - aFirstPar);
-    const double aV1 = std::min(aSpineLen, aC.RawULast - aFirstPar);
+    const double aV0 = std::max(aEnvMin, aC.RawUFirst - aFirstPar);
+    const double aV1 = std::min(aEnvMax, aC.RawULast - aFirstPar);
     if (aV1 - aV0 > aSpanTol && aC.DistMin < aDContact - aSpanTol)
     {
       thePlan.IsRadiusTooLarge = true;
       return true;
     }
+  }
+
+  // Guardrail 5 (V1 hardened scope gates for convex planar slanted/multi-face end chains).
+  if (thePlan.CliffUFirst >= thePlan.CliffULast - aSpanTol
+      || thePlan.OppUFirst >= thePlan.OppULast - aSpanTol)
+  {
+    thePlan.IsRadiusTooLarge = true;
+    return true;
+  }
+
+  auto checkEndChainV1 = [&](const ChFi3d_EndBoundaryChain& theCh, const bool theActive) -> bool {
+    if (!theActive)
+    {
+      return true;
+    }
+    if (!theCh.IsMonotoneU)
+    {
+      return false; // V1 gate: non-monotone zigzag/hourglass end chain (V2-2)
+    }
+    if (theCh.IsSlanted && !theCh.ReachesContact)
+    {
+      return false; // V1 gate: slanted end + low shoulder/overhang (V2-3)
+    }
+    for (int k = 1; k <= theCh.Segments.Length(); ++k)
+    {
+      const ChFi3d_EndBoundarySeg& aS = theCh.Segments.Value(k);
+      if (!aS.IsLine || !aS.IsPlanarAdj)
+      {
+        return false; // V1 gate: curved edge or non-planar end wall (V2-5)
+      }
+      if (!aS.IsConvex)
+      {
+        return false; // V1 gate: concave protruding slanted end wall (V2-1)
+      }
+      const gp_Pln aPlS = BRepAdaptor_Surface(aS.AdjFace, false).Plane();
+      if (std::abs(aPlS.Axis().Direction().Dot(aAxis)) <= THE_GRAZING_SIN_THRESHOLD)
+      {
+        return false; // Constraint 3: reject grazing end-wall planes nearly parallel to spine axis
+      }
+    }
+    return true;
+  };
+  if (!checkEndChainV1(thePlan.EndChainFirst, aFirstNeedsCustom)
+      || !checkEndChainV1(thePlan.EndChainLast, aLastNeedsCustom))
+  {
+    thePlan.IsRadiusTooLarge = true;
+    return true;
   }
 
   std::vector<ChFi3d_CliffSpan> aRawSpans;
@@ -847,8 +1529,8 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     {
       continue;
     }
-    const double aV0 = std::max(0.0, aC.RawUFirst - aFirstPar);
-    const double aV1 = std::min(aSpineLen, aC.RawULast - aFirstPar);
+    const double aV0 = std::max(thePlan.CliffUFirst, aC.RawUFirst - aFirstPar);
+    const double aV1 = std::min(thePlan.CliffULast, aC.RawULast - aFirstPar);
     if (aV1 - aV0 <= aSpanTol)
     {
       continue;
@@ -966,7 +1648,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
             aRawSpans.end(),
             [](const ChFi3d_CliffSpan& a, const ChFi3d_CliffSpan& b) { return a.V0 < b.V0; });
 
-  // Build complete ordered partition of [0, aSpineLen],
+  // Build complete ordered partition of active cliff rail [CliffUFirst, CliffULast],
   // filling verified interior gaps with SpanFloorInterior.
   TopoDS_Face aFSupFwd = aFaces[thePlan.CliffSide - 1];
   aFSupFwd.Orientation(TopAbs_FORWARD);
@@ -980,7 +1662,7 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     return aSupClass.Perform(gp_Pnt2d(aUs, aVs)) != TopAbs_OUT;
   };
 
-  double aCurV = 0.0;
+  double aCurV = thePlan.CliffUFirst;
   for (const ChFi3d_CliffSpan& aSp : aRawSpans)
   {
     if (aSp.V0 > aCurV + aSpanTol)
@@ -1002,9 +1684,9 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     thePlan.Spans.Append(aSp);
     aCurV = std::max(aCurV, aSp.V1);
   }
-  if (aSpineLen > aCurV + aSpanTol)
+  if (thePlan.CliffULast > aCurV + aSpanTol)
   {
-    if (!isInteriorFloorGap(aCurV, aSpineLen))
+    if (!isInteriorFloorGap(aCurV, thePlan.CliffULast))
     {
       thePlan.IsRadiusTooLarge = true;
       return true;
@@ -1012,11 +1694,38 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     ChFi3d_CliffSpan aGap;
     aGap.Kind           = ChFi3d_SpanFloorInterior;
     aGap.V0             = aCurV;
-    aGap.V1             = aSpineLen;
+    aGap.V1             = thePlan.CliffULast;
     aGap.LocalDist      = aDContact;
     aGap.UWall          = aUCliffBase;
     aGap.WallLineOrigin = thePlan.CliffRefPoint;
     thePlan.Spans.Append(aGap);
+  }
+
+  // v1 gate: reject total-consumption support face containing inner wire(s) (holes).
+  if (thePlan.HasSlantedEnd)
+  {
+    bool aAnyFloorSurvives = false;
+    for (int k = 1; k <= thePlan.Spans.Length(); ++k)
+    {
+      if (thePlan.Spans.Value(k).Kind == ChFi3d_SpanFloorInterior)
+      {
+        aAnyFloorSurvives = true;
+        break;
+      }
+    }
+    if (!aAnyFloorSurvives)
+    {
+      int aNbWires = 0;
+      for (TopExp_Explorer aExW(aFSupFwd, TopAbs_WIRE); aExW.More(); aExW.Next())
+      {
+        ++aNbWires;
+      }
+      if (aNbWires > 1)
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+    }
   }
 
   thePlan.HasOverhang = false;

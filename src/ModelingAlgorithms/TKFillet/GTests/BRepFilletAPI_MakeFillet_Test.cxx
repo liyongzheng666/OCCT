@@ -2457,3 +2457,260 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffNotch_NonTargetObstacleGuardrails)
     EXPECT_EQ(aFillet.StripeStatus(1), ChFiDS_RadiusTooLarge) << aRC.Name;
   }
 }
+
+namespace
+{
+TopoDS_Shape buildSlantedBossOnSlab(const std::vector<std::pair<double, double>>& theXZPoly,
+                                    const double                                  theYBack,
+                                    const double                                  theYFront,
+                                    const double                                  theSlabX0,
+                                    const double                                  theSlabX1,
+                                    const double                                  theSpineX0,
+                                    const double                                  theSpineX1,
+                                    TopoDS_Edge&                                  theOutSpine,
+                                    const TopoDS_Shape&                           theCut = TopoDS_Shape())
+{
+  BRepBuilderAPI_MakePolygon aPoly;
+  for (const auto& aPt : theXZPoly)
+  {
+    aPoly.Add(gp_Pnt(aPt.first, theYBack, aPt.second));
+  }
+  aPoly.Close();
+  BRepBuilderAPI_MakeFace aFace(aPoly.Wire());
+  BRepPrimAPI_MakePrism   aBoss(aFace.Face(), gp_Vec(0.0, theYFront - theYBack, 0.0));
+  TopoDS_Shape            aBossShape = aBoss.Shape();
+  if (!theCut.IsNull())
+  {
+    BRepAlgoAPI_Cut aCutOp(aBossShape, theCut);
+    aBossShape = aCutOp.Shape();
+  }
+
+  BRepPrimAPI_MakeBox aSlab(gp_Pnt(theSlabX0, -40.0, -15.0), gp_Pnt(theSlabX1, 80.0, 0.0));
+  BRepAlgoAPI_Fuse    aFuse(aSlab.Shape(), aBossShape);
+  TopoDS_Shape        aRes = aFuse.Shape();
+
+  for (TopExp_Explorer aExp(aRes, TopAbs_EDGE); aExp.More(); aExp.Next())
+  {
+    const TopoDS_Edge& aE = TopoDS::Edge(aExp.Current());
+    TopoDS_Vertex      aV1, aV2;
+    TopExp::Vertices(aE, aV1, aV2);
+    const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+    const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+    if (std::abs(aP1.Y() - theYFront) < 1e-4 && std::abs(aP2.Y() - theYFront) < 1e-4
+        && std::abs(aP1.Z()) < 1e-4 && std::abs(aP2.Z()) < 1e-4
+        && std::abs(std::min(aP1.X(), aP2.X()) - theSpineX0) < 1e-4
+        && std::abs(std::max(aP1.X(), aP2.X()) - theSpineX1) < 1e-4)
+    {
+      theOutSpine = aE;
+      break;
+    }
+  }
+  return aRes;
+}
+
+int countCylinderEdges(const TopoDS_Shape& theShape)
+{
+  for (TopExp_Explorer aFExp(theShape, TopAbs_FACE); aFExp.More(); aFExp.Next())
+  {
+    const TopoDS_Face& aF = TopoDS::Face(aFExp.Current());
+    if (BRepAdaptor_Surface(aF, false).GetType() == GeomAbs_Cylinder)
+    {
+      int aCnt = 0;
+      for (TopExp_Explorer aEExp(aF, TopAbs_EDGE); aEExp.More(); aEExp.Next())
+      {
+        ++aCnt;
+      }
+      return aCnt;
+    }
+  }
+  return 0;
+}
+} // namespace
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffSlantedEnd_MultiFaceKinked_UserScenario)
+{
+  const double aH    = 40.0;
+  const double aW    = 28.0;
+  const double aHSp  = 8.0;
+  const double aXSp  = aHSp / std::tan(78.0 * M_PI / 180.0);
+  const double aXTop = aXSp + (aH - aHSp) / std::tan(83.7 * M_PI / 180.0);
+
+  TopoDS_Edge        aSpine;
+  const TopoDS_Shape aBase = buildSlantedBossOnSlab(
+    {{0.0, 0.0}, {aW, 0.0}, {aW, aH}, {aXTop, aH}, {aXSp, aHSp}},
+    -30.0,
+    0.0,
+    -40.0,
+    80.0,
+    0.0,
+    aW,
+    aSpine);
+  ASSERT_FALSE(aSpine.IsNull());
+
+  for (double aR : {45.0, 55.0})
+  {
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(aR, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone()) << "Failed for R=" << aR;
+
+    const TopoDS_Shape& aRes = aFillet.Shape();
+    EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << "BRepCheck failed for R=" << aR;
+    EXPECT_TRUE(checkBopValid(aRes)) << "BOPCheck failed for R=" << aR;
+    EXPECT_EQ(countCylinderEdges(aRes), 5) << "Expected 5 edges on fillet cylinder for 2-face end";
+    // VARIANT2: continuous crease extension eliminates redundant degree-2 vertex at (aXSp, 0, aHSp).
+    EXPECT_FALSE(hasVertexNear(aRes, gp_Pnt(aXSp, 0.0, aHSp), 1e-3));
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffSlantedEnd_SingleSlantedAndOutwardFlare)
+{
+  // 1) Steep 45-deg single inward slanted left face
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(
+      {{0.0, 0.0}, {50.0, 0.0}, {50.0, 30.0}, {30.0, 30.0}},
+      -30.0,
+      0.0,
+      -40.0,
+      90.0,
+      0.0,
+      50.0,
+      aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(45.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFillet.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFillet.Shape()));
+    EXPECT_EQ(countCylinderEdges(aFillet.Shape()), 4);
+  }
+
+  // 2) 2-face kinked outward flare (x_TFL < 0)
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(
+      {{0.0, 0.0}, {30.0, 0.0}, {30.0, 40.0}, {-10.0, 40.0}, {-3.0, 12.0}},
+      -30.0,
+      0.0,
+      -50.0,
+      80.0,
+      0.0,
+      30.0,
+      aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(45.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFillet.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFillet.Shape()));
+    EXPECT_EQ(countCylinderEdges(aFillet.Shape()), 5);
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffSlantedEnd_DualEndStrongTaperAndPartial)
+{
+  // 1) Dual-end: left 2-face kinked + right single slanted
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(
+      {{0.0, 0.0}, {40.0, 0.0}, {34.0, 40.0}, {5.0, 40.0}, {2.0, 10.0}},
+      -30.0,
+      0.0,
+      -40.0,
+      80.0,
+      0.0,
+      40.0,
+      aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(45.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFillet.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFillet.Shape()));
+    EXPECT_EQ(countCylinderEdges(aFillet.Shape()), 5);
+  }
+
+  // 2) Strong taper x_TFL > W/2 (W=30, x_TFL=16, H=20, R=30)
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(
+      {{0.0, 0.0}, {30.0, 0.0}, {30.0, 20.0}, {16.0, 20.0}},
+      -30.0,
+      0.0,
+      -40.0,
+      80.0,
+      0.0,
+      30.0,
+      aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(30.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFillet.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFillet.Shape()));
+  }
+
+  // 3) Partial front-face consumption (stepped front face: H_tall=40 slanted left, H_low=20 right, R=25)
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(
+      {{0.0, 0.0}, {40.0, 0.0}, {40.0, 20.0}, {18.0, 20.0}, {18.0, 40.0}, {8.0, 40.0}},
+      -30.0,
+      0.0,
+      -40.0,
+      80.0,
+      0.0,
+      40.0,
+      aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(25.0, aSpine);
+    aFillet.Build();
+    ASSERT_TRUE(aFillet.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFillet.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFillet.Shape()));
+    EXPECT_EQ(countCylinderEdges(aFillet.Shape()), 5);
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffSlantedEnd_V1GuardrailRefusals)
+{
+  struct RefusalPoly
+  {
+    const char*                            Name;
+    std::vector<std::pair<double, double>> Poly;
+    double                                 SpineX1;
+    TopoDS_Shape                           Cut;
+  };
+  const TopoDS_Shape aHole =
+    BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(22.0, -35.0, 20.0), gp_Dir(0.0, 1.0, 0.0)), 4.0, 40.0)
+      .Shape();
+  // Note: SlantedPlusOverhang is now solved by V2-3 and tested in CliffV23_SlantedOverhangAndCantilever.
+  const RefusalPoly aCases[] = {
+    {"CollapsedTopTriangle", {{0.0, 0.0}, {30.0, 0.0}, {15.0, 40.0}}, 30.0, TopoDS_Shape()},
+  };
+  for (const RefusalPoly& aC : aCases)
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase =
+      buildSlantedBossOnSlab(aC.Poly, -30.0, 0.0, -50.0, 80.0, 0.0, aC.SpineX1, aSpine, aC.Cut);
+    ASSERT_FALSE(aSpine.IsNull()) << aC.Name;
+    BRepFilletAPI_MakeFillet aFillet(aBase);
+    aFillet.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFillet.Add(45.0, aSpine);
+    aFillet.Build();
+    EXPECT_FALSE(aFillet.IsDone()) << aC.Name << " should cleanly refuse";
+    EXPECT_EQ(aFillet.StripeStatus(1), ChFiDS_RadiusTooLarge) << aC.Name;
+  }
+}

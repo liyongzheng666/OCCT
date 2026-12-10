@@ -783,6 +783,13 @@ private:
                                                 ChFi3d_CliffPlan&                 thePlan,
                                                 const bool                        thePrepareOnSame);
 
+  Standard_EXPORT bool PerformCliffMultiFaceEndCorner(const int                         theIndex,
+                                                      const occ::handle<ChFiDS_Stripe>& theStripe,
+                                                      occ::handle<ChFiDS_SurfData>&     theFd,
+                                                      const bool                        theIsFirst,
+                                                      ChFi3d_CliffPlan&                 thePlan,
+                                                      const bool                        thePrepareOnSame);
+
   Standard_EXPORT bool FaceTangency(const TopoDS_Edge&   E0,
                                     const TopoDS_Edge&   E1,
                                     const TopoDS_Vertex& V) const;
