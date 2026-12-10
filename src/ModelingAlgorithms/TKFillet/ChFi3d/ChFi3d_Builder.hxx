@@ -19,6 +19,8 @@
 
 #include <BRepAdaptor_Curve2d.hxx>
 #include <BRepAdaptor_Surface.hxx>
+#include <ChFi3d_CliffData.hxx>
+#include <ChFi3d_OverflowMode.hxx>
 #include <GeomAbs_Shape.hxx>
 #include <ChFiDS_ErrorStatus.hxx>
 #include <ChFiDS_Map.hxx>
@@ -738,6 +740,11 @@ protected:
                                     const bool                            Gf1,
                                     const bool                            Gf2);
 
+  Standard_EXPORT void ConexFaces(const occ::handle<ChFiDS_Spine>&  Sp,
+                                  const int                         IEdge,
+                                  occ::handle<BRepAdaptor_Surface>& HS1,
+                                  occ::handle<BRepAdaptor_Surface>& HS2) const;
+
   double                                                                            tolappangle;
   double                                                                            tolesp;
   double                                                                            tol2d;
@@ -761,6 +768,12 @@ protected:
   NCollection_DataMap<TopoDS_Shape, TopoDS_Shape, TopTools_ShapeMapHasher>          myEdgeFirstFace;
   bool                                                                              done;
   bool                                                                              hasresult;
+  ChFi3d_OverflowMode                                                               myOverflowMode;
+
+  ChFi3d_CliffSelectPolicy                          cliffSelectPolicy() const;
+  void                                              setCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy);
+  NCollection_DataMap<int, ChFi3d_CliffPlan>&       cliffPlans();
+  const NCollection_DataMap<int, ChFi3d_CliffPlan>& cliffPlans() const;
 
 private:
   Standard_EXPORT bool FaceTangency(const TopoDS_Edge&   E0,
@@ -828,11 +841,6 @@ private:
                                 gp_Pnt2d&                              P1,
                                 gp_Pnt2d&                              P2,
                                 double&                                First) const;
-
-  Standard_EXPORT void ConexFaces(const occ::handle<ChFiDS_Spine>&  Sp,
-                                  const int                         IEdge,
-                                  occ::handle<BRepAdaptor_Surface>& HS1,
-                                  occ::handle<BRepAdaptor_Surface>& HS2) const;
 
   //! Assign to tolesp parameter minimal value of spine's tolesp if it is less
   //! than default initial value.

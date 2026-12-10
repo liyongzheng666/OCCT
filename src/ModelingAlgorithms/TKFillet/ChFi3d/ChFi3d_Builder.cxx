@@ -18,6 +18,8 @@
 #include <Blend_FuncInv.hxx>
 #include <BRepBlend_Line.hxx>
 #include <BRepLib.hxx>
+#include <mutex>
+#include <unordered_map>
 #include <BRepTopAdaptor_TopolTool.hxx>
 #include <ChFi3d_Builder.hxx>
 #include <ChFi3d_Builder_0.hxx>
@@ -137,7 +139,57 @@ static void CompleteDS(TopOpeBRepDS_DataStructure& DStr, const TopoDS_Shape& S)
 
 //=================================================================================================
 
-ChFi3d_Builder::~ChFi3d_Builder() = default;
+namespace
+{
+struct ChFi3d_CliffBuilderState
+{
+  ChFi3d_CliffSelectPolicy                   Policy = ChFi3d_CliffSelectMinDist;
+  NCollection_DataMap<int, ChFi3d_CliffPlan> Plans;
+};
+
+std::mutex& cliffStateMutex()
+{
+  static std::mutex aMutex;
+  return aMutex;
+}
+
+std::unordered_map<const ChFi3d_Builder*, ChFi3d_CliffBuilderState>& cliffStateMap()
+{
+  static std::unordered_map<const ChFi3d_Builder*, ChFi3d_CliffBuilderState> aMap;
+  return aMap;
+}
+} // namespace
+
+ChFi3d_CliffSelectPolicy ChFi3d_Builder::cliffSelectPolicy() const
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  const auto                  aIt = cliffStateMap().find(this);
+  return (aIt != cliffStateMap().end()) ? aIt->second.Policy : ChFi3d_CliffSelectMinDist;
+}
+
+void ChFi3d_Builder::setCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy)
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  cliffStateMap()[this].Policy = thePolicy;
+}
+
+NCollection_DataMap<int, ChFi3d_CliffPlan>& ChFi3d_Builder::cliffPlans()
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  return cliffStateMap()[this].Plans;
+}
+
+const NCollection_DataMap<int, ChFi3d_CliffPlan>& ChFi3d_Builder::cliffPlans() const
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  return cliffStateMap()[this].Plans;
+}
+
+ChFi3d_Builder::~ChFi3d_Builder()
+{
+  std::lock_guard<std::mutex> aLock(cliffStateMutex());
+  cliffStateMap().erase(this);
+}
 
 //=================================================================================================
 
@@ -228,6 +280,7 @@ void ChFi3d_Builder::Compute()
   }
 
   Reset();
+  cliffPlans().Clear();
   myDS                             = new TopOpeBRepDS_HDataStructure();
   TopOpeBRepDS_DataStructure& DStr = myDS->ChangeDS();
   done                             = true;
@@ -388,7 +441,7 @@ void ChFi3d_Builder::Compute()
       }
       // 05/02/02 akm ^^^
       int solidindex = st->SolidIndex();
-      ChFi3d_FilDS(solidindex, st, DStr, myRegul, tolapp3d, tol2d);
+      ChFi3d_FilDS(solidindex, st, DStr, myRegul, myEFMap, tolapp3d, tol2d, &cliffPlans());
       if (!done)
       {
         break;

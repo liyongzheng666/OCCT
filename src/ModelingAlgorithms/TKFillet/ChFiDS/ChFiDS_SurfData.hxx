@@ -149,6 +149,16 @@ public:
 
   void TwistOnS2(const bool T);
 
+  bool IsCliff1() const;
+
+  bool IsCliff2() const;
+
+  bool IsCliff(const int OnS) const;
+
+  void SetCliff1(const bool theFlag);
+
+  void SetCliff2(const bool theFlag);
+
   DEFINE_STANDARD_RTTIEXT(ChFiDS_SurfData, Standard_Transient)
 
 private:
@@ -176,6 +186,8 @@ private:
   bool                            isoncurv2;
   bool                            twistons1;
   bool                            twistons2;
+  bool                            myIsCliff1;
+  bool                            myIsCliff2;
   TopAbs_Orientation              orientation;
 };
 

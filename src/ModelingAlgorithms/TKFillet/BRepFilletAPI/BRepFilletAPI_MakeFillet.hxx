@@ -21,7 +21,9 @@
 #include <Standard_DefineAlloc.hxx>
 #include <Standard_Handle.hxx>
 
+#include <ChFi3d_CliffData.hxx>
 #include <ChFi3d_FilBuilder.hxx>
+#include <ChFi3d_OverflowMode.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopTools_ShapeMapHasher.hxx>
 #include <NCollection_Map.hxx>
@@ -202,6 +204,29 @@ public:
 
   //! Returns the type of fillet shape built by this algorithm.
   Standard_EXPORT ChFi3d_FilletShape GetFilletShape() const;
+
+  //! Sets the overflow handling mode when a fillet exceeds a support face boundary.
+  Standard_EXPORT void SetOverflowMode(const ChFi3d_OverflowMode theMode);
+
+  //! Returns the current overflow handling mode.
+  Standard_EXPORT ChFi3d_OverflowMode GetOverflowMode() const;
+
+  //! Sets the multi-candidate cliff-edge selection policy.
+  Standard_EXPORT void SetCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy);
+
+  //! Returns the current multi-candidate cliff-edge selection policy.
+  Standard_EXPORT ChFi3d_CliffSelectPolicy GetCliffSelectPolicy() const;
+
+  //! Adds an explicit cliff edge for contour <IC>.
+  Standard_EXPORT void AddCliffEdge(const int IC, const TopoDS_Edge& E);
+
+  //! Clears all explicit cliff edges for contour <IC>.
+  Standard_EXPORT void ClearCliffEdges(const int IC);
+
+  //! Scans candidate cliff edges for contour <IC>.
+  Standard_EXPORT void CandidateCliffEdges(
+    const int                                    IC,
+    NCollection_Sequence<ChFi3d_CliffCandidate>& theOut) const;
 
   //! Returns the number of contours generated using the
   //! Add function in the internal data structure of this algorithm.

@@ -15,6 +15,8 @@
 // commercial license or contractual agreement.
 
 #include <Adaptor2d_Curve2d.hxx>
+#include <cstdlib>
+#include <cstring>
 #include <AppBlend_Approx.hxx>
 #include <Blend_CurvPointFuncInv.hxx>
 #include <Blend_FuncInv.hxx>
@@ -340,6 +342,8 @@ static TopOpeBRepDS_BuildTool mkbuildtool()
 
 ChFi3d_Builder::ChFi3d_Builder(const TopoDS_Shape& S, const double Ta)
     : done(false),
+      hasresult(false),
+      myOverflowMode(ChFi3d_OverflowNone),
       myShape(S)
 {
   myDS   = new TopOpeBRepDS_HDataStructure();
@@ -351,6 +355,25 @@ ChFi3d_Builder::ChFi3d_Builder(const TopoDS_Shape& S, const double Ta)
   myVEMap.Fill(S, TopAbs_VERTEX, TopAbs_EDGE);
   SetParams(Ta, 1.0e-4, 1.e-5, 1.e-4, 1.e-5, 1.e-3);
   SetContinuity(GeomAbs_C1, Ta);
+  if (const char* aCliffEnv = std::getenv("OCCT_FILLET_OVERFLOW_CLIFF"))
+  {
+    if (std::strcmp(aCliffEnv, "1") == 0 || std::strcmp(aCliffEnv, "true") == 0
+        || std::strcmp(aCliffEnv, "TRUE") == 0)
+    {
+      myOverflowMode = ChFi3d_OverflowCliff;
+    }
+  }
+  if (const char* aPolicyEnv = std::getenv("OCCT_FILLET_CLIFF_POLICY"))
+  {
+    if (std::strcmp(aPolicyEnv, "mindist") == 0)
+    {
+      setCliffSelectPolicy(ChFi3d_CliffSelectMinDist);
+    }
+    else if (std::strcmp(aPolicyEnv, "maxlen") == 0)
+    {
+      setCliffSelectPolicy(ChFi3d_CliffSelectMaxLength);
+    }
+  }
 }
 
 //=================================================================================================

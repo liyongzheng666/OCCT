@@ -247,3 +247,28 @@ inline void ChFiDS_SurfData::TwistOnS2(const bool T)
 {
   twistons2 = T;
 }
+
+inline bool ChFiDS_SurfData::IsCliff1() const
+{
+  return myIsCliff1;
+}
+
+inline bool ChFiDS_SurfData::IsCliff2() const
+{
+  return myIsCliff2;
+}
+
+inline bool ChFiDS_SurfData::IsCliff(const int OnS) const
+{
+  return (OnS == 1) ? myIsCliff1 : myIsCliff2;
+}
+
+inline void ChFiDS_SurfData::SetCliff1(const bool theFlag)
+{
+  myIsCliff1 = theFlag;
+}
+
+inline void ChFiDS_SurfData::SetCliff2(const bool theFlag)
+{
+  myIsCliff2 = theFlag;
+}

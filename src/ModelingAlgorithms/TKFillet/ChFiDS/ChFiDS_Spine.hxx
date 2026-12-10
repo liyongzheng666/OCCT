@@ -29,6 +29,7 @@
 #include <ChFiDS_TypeOfConcavity.hxx>
 #include <NCollection_Array1.hxx>
 #include <NCollection_HArray1.hxx>
+#include <TopoDS_Edge.hxx>
 #include <TopoDS_Shape.hxx>
 #include <NCollection_Sequence.hxx>
 
@@ -247,6 +248,15 @@ public:
   //! Return tolesp parameter
   Standard_EXPORT double GetTolesp() const;
 
+  //! Registers an explicit cliff edge on this spine.
+  Standard_EXPORT void AddCliffEdge(const TopoDS_Edge& theEdge);
+
+  //! Clears all explicit cliff edges on this spine.
+  Standard_EXPORT void ClearCliffEdges();
+
+  //! Returns the list of explicit cliff edges on this spine.
+  Standard_EXPORT const NCollection_List<TopoDS_Edge>& CliffEdges() const;
+
   DEFINE_STANDARD_RTTIEXT(ChFiDS_Spine, Standard_Transient)
 
 protected:
@@ -286,6 +296,7 @@ private:
   double                                   valref;
   bool                                     hasref;
   ChFiDS_ErrorStatus                       errorstate;
+  NCollection_List<TopoDS_Edge>            myCliffEdges;
 };
 
 #include <ChFiDS_Spine.lxx>

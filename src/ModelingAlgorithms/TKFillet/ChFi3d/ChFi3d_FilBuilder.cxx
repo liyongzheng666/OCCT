@@ -32,7 +32,9 @@
 #include <BRepBlend_SurfRstConstRad.hxx>
 #include <BRepBlend_SurfRstEvolRad.hxx>
 #include <BRepBlend_Walking.hxx>
+#include <ChFi3d.hxx>
 #include <ChFi3d_Builder_0.hxx>
+#include <ChFi3d_CliffEdgeFinder.hxx>
 #include <ChFi3d_FilBuilder.hxx>
 #include <ChFi3d_SearchSing.hxx>
 #include <ChFiDS_ErrorStatus.hxx>
@@ -190,6 +192,124 @@ ChFi3d_FilletShape ChFi3d_FilBuilder::GetFilletShape() const
       break;
   }
   return filshape;
+}
+
+//=================================================================================================
+
+void ChFi3d_FilBuilder::SetOverflowMode(const ChFi3d_OverflowMode theMode)
+{
+  myOverflowMode = theMode;
+}
+
+//=================================================================================================
+
+ChFi3d_OverflowMode ChFi3d_FilBuilder::GetOverflowMode() const
+{
+  return myOverflowMode;
+}
+
+//=================================================================================================
+
+void ChFi3d_FilBuilder::SetCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy)
+{
+  setCliffSelectPolicy(thePolicy);
+}
+
+//=================================================================================================
+
+ChFi3d_CliffSelectPolicy ChFi3d_FilBuilder::GetCliffSelectPolicy() const
+{
+  return cliffSelectPolicy();
+}
+
+//=================================================================================================
+
+void ChFi3d_FilBuilder::AddCliffEdge(const int IC, const TopoDS_Edge& E)
+{
+  if (IC < 1 || IC > NbElements())
+  {
+    return;
+  }
+  occ::handle<ChFiDS_Spine> aSp = Value(IC);
+  if (!aSp.IsNull())
+  {
+    aSp->AddCliffEdge(E);
+  }
+}
+
+//=================================================================================================
+
+void ChFi3d_FilBuilder::ClearCliffEdges(const int IC)
+{
+  if (IC < 1 || IC > NbElements())
+  {
+    return;
+  }
+  occ::handle<ChFiDS_Spine> aSp = Value(IC);
+  if (!aSp.IsNull())
+  {
+    aSp->ClearCliffEdges();
+  }
+}
+
+//=================================================================================================
+
+void ChFi3d_FilBuilder::CandidateCliffEdges(
+  const int                                    IC,
+  NCollection_Sequence<ChFi3d_CliffCandidate>& theOut) const
+{
+  theOut.Clear();
+  if (IC < 1 || IC > NbElements())
+  {
+    return;
+  }
+  occ::handle<ChFiDS_Spine>    aSp  = Value(IC);
+  occ::handle<ChFiDS_FilSpine> aFsp = occ::down_cast<ChFiDS_FilSpine>(aSp);
+  if (aFsp.IsNull())
+  {
+    return;
+  }
+  aFsp->Load();
+
+  TopAbs_Orientation aRefOr1, aRefOr2;
+  int                aRefChoix = 0;
+  StripeOrientations(aFsp, aRefOr1, aRefOr2, aRefChoix);
+
+  const ChFi3d_OverflowMode aMode =
+    (myOverflowMode == ChFi3d_OverflowNone) ? ChFi3d_OverflowCliff : myOverflowMode;
+
+  occ::handle<BRepAdaptor_Surface> aHS1, aHS2;
+  for (int iedge = 1; iedge <= aFsp->NbEdges(); ++iedge)
+  {
+    if (!aFsp->IsConstant(iedge))
+    {
+      continue;
+    }
+    const double aRad = aFsp->Radius(iedge);
+    ConexFaces(aFsp, iedge, aHS1, aHS2);
+    TopAbs_Orientation aOr1 = aHS1->Face().Orientation();
+    TopAbs_Orientation aOr2 = aHS2->Face().Orientation();
+    ChFi3d::NextSide(aOr1, aOr2, aRefOr1, aRefOr2, aRefChoix);
+
+    ChFi3d_CliffPlan aPlan;
+    if (ChFi3d_CliffEdgeFinder::FindCandidates(aFsp,
+                                               iedge,
+                                               aHS1,
+                                               aHS2,
+                                               aOr1,
+                                               aOr2,
+                                               aRad,
+                                               aMode,
+                                               myEFMap,
+                                               tolapp3d,
+                                               aPlan))
+    {
+      for (int k = 1; k <= aPlan.Candidates.Length(); ++k)
+      {
+        theOut.Append(aPlan.Candidates.Value(k));
+      }
+    }
+  }
 }
 
 //=================================================================================================

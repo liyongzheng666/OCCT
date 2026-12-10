@@ -100,6 +100,38 @@ void ChFiDS_Spine::AppendOffsetElSpine(const occ::handle<ChFiDS_ElSpine>& Els)
 
 //=================================================================================================
 
+void ChFiDS_Spine::AddCliffEdge(const TopoDS_Edge& theEdge)
+{
+  if (theEdge.IsNull())
+  {
+    return;
+  }
+  for (NCollection_List<TopoDS_Edge>::Iterator anIt(myCliffEdges); anIt.More(); anIt.Next())
+  {
+    if (anIt.Value().IsSame(theEdge))
+    {
+      return;
+    }
+  }
+  myCliffEdges.Append(theEdge);
+}
+
+//=================================================================================================
+
+void ChFiDS_Spine::ClearCliffEdges()
+{
+  myCliffEdges.Clear();
+}
+
+//=================================================================================================
+
+const NCollection_List<TopoDS_Edge>& ChFiDS_Spine::CliffEdges() const
+{
+  return myCliffEdges;
+}
+
+//=================================================================================================
+
 occ::handle<ChFiDS_ElSpine> ChFiDS_Spine::ElSpine(const TopoDS_Edge& E) const
 {
   return ElSpine(Index(E));

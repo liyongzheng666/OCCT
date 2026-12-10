@@ -20,6 +20,8 @@
 #include <TopOpeBRepDS_SurfaceCurveInterference.hxx>
 #include <TopOpeBRepDS_CurvePointInterference.hxx>
 #include <TopOpeBRepDS_DataStructure.hxx>
+#include <ChFi3d_CliffData.hxx>
+#include <NCollection_DataMap.hxx>
 #include <BRepBlend_Extremity.hxx>
 #include <ChFiDS_Stripe.hxx>
 #include <ChFiDS_SurfData.hxx>
@@ -371,12 +373,14 @@ occ::handle<TopOpeBRepDS_CurvePointInterference> ChFi3d_FilVertexInDS(const TopA
                                                                       const int                Ip,
                                                                       const double             Par);
 
-void ChFi3d_FilDS(const int                         SolidIndex,
-                  const occ::handle<ChFiDS_Stripe>& CorDat,
-                  TopOpeBRepDS_DataStructure&       DStr,
-                  NCollection_List<ChFiDS_Regul>&   reglist,
-                  const double                      tol3d,
-                  const double                      tol2d);
+void ChFi3d_FilDS(const int                                         SolidIndex,
+                  const occ::handle<ChFiDS_Stripe>&                 CorDat,
+                  TopOpeBRepDS_DataStructure&                       DStr,
+                  NCollection_List<ChFiDS_Regul>&                   reglist,
+                  const ChFiDS_Map&                                 theEFMap,
+                  const double                                      tol3d,
+                  const double                                      tol2d,
+                  const NCollection_DataMap<int, ChFi3d_CliffPlan>* theCliffPlans = nullptr);
 
 void ChFi3d_StripeEdgeInter(const occ::handle<ChFiDS_Stripe>& theStripe1,
                             const occ::handle<ChFiDS_Stripe>& theStripe2,

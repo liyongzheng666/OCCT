@@ -57,6 +57,57 @@ void BRepFilletAPI_MakeFillet::SetContinuity(const GeomAbs_Shape InternalContinu
 
 //=================================================================================================
 
+void BRepFilletAPI_MakeFillet::SetOverflowMode(const ChFi3d_OverflowMode theMode)
+{
+  myBuilder.SetOverflowMode(theMode);
+}
+
+//=================================================================================================
+
+void BRepFilletAPI_MakeFillet::SetCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy)
+{
+  myBuilder.SetCliffSelectPolicy(thePolicy);
+}
+
+//=================================================================================================
+
+ChFi3d_CliffSelectPolicy BRepFilletAPI_MakeFillet::GetCliffSelectPolicy() const
+{
+  return myBuilder.GetCliffSelectPolicy();
+}
+
+//=================================================================================================
+
+ChFi3d_OverflowMode BRepFilletAPI_MakeFillet::GetOverflowMode() const
+{
+  return myBuilder.GetOverflowMode();
+}
+
+//=================================================================================================
+
+void BRepFilletAPI_MakeFillet::AddCliffEdge(const int IC, const TopoDS_Edge& E)
+{
+  myBuilder.AddCliffEdge(IC, E);
+}
+
+//=================================================================================================
+
+void BRepFilletAPI_MakeFillet::ClearCliffEdges(const int IC)
+{
+  myBuilder.ClearCliffEdges(IC);
+}
+
+//=================================================================================================
+
+void BRepFilletAPI_MakeFillet::CandidateCliffEdges(
+  const int                                    IC,
+  NCollection_Sequence<ChFi3d_CliffCandidate>& theOut) const
+{
+  myBuilder.CandidateCliffEdges(IC, theOut);
+}
+
+//=================================================================================================
+
 void BRepFilletAPI_MakeFillet::Add(const TopoDS_Edge& E)
 {
   myBuilder.Add(E);

@@ -35,6 +35,8 @@ ChFiDS_SurfData::ChFiDS_SurfData()
       isoncurv2(false),
       twistons1(false),
       twistons2(false),
+      myIsCliff1(false),
+      myIsCliff2(false),
       orientation(TopAbs_FORWARD)
 {
 }
@@ -67,8 +69,10 @@ void ChFiDS_SurfData::Copy(const occ::handle<ChFiDS_SurfData>& Other)
   myfirstextend = Other->myfirstextend;
   mylastextend  = Other->mylastextend;
 
-  twistons1 = Other->twistons1;
-  twistons2 = Other->twistons2;
+  twistons1  = Other->twistons1;
+  twistons2  = Other->twistons2;
+  myIsCliff1 = Other->myIsCliff1;
+  myIsCliff2 = Other->myIsCliff2;
 }
 
 //=================================================================================================

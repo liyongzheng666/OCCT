@@ -20,6 +20,7 @@
 #include <BRepAdaptor_Surface.hxx>
 #include <BlendFunc_SectionShape.hxx>
 #include <ChFi3d_Builder.hxx>
+#include <ChFi3d_CliffData.hxx>
 #include <ChFi3d_FilletShape.hxx>
 #include <ChFiDS_Stripe.hxx>
 #include <NCollection_List.hxx>
@@ -59,6 +60,29 @@ public:
 
   //! Returns the type of fillet surface.
   Standard_EXPORT ChFi3d_FilletShape GetFilletShape() const;
+
+  //! Sets the overflow handling mode when a fillet exceeds a support face boundary.
+  Standard_EXPORT void SetOverflowMode(const ChFi3d_OverflowMode theMode);
+
+  //! Returns the current overflow handling mode.
+  Standard_EXPORT ChFi3d_OverflowMode GetOverflowMode() const;
+
+  //! Sets the multi-candidate cliff-edge selection policy.
+  Standard_EXPORT void SetCliffSelectPolicy(const ChFi3d_CliffSelectPolicy thePolicy);
+
+  //! Returns the current multi-candidate cliff-edge selection policy.
+  Standard_EXPORT ChFi3d_CliffSelectPolicy GetCliffSelectPolicy() const;
+
+  //! Adds an explicit cliff edge for contour <IC>.
+  Standard_EXPORT void AddCliffEdge(const int IC, const TopoDS_Edge& E);
+
+  //! Clears all explicit cliff edges for contour <IC>.
+  Standard_EXPORT void ClearCliffEdges(const int IC);
+
+  //! Scans candidate cliff edges for contour <IC> using its current radius settings.
+  Standard_EXPORT void CandidateCliffEdges(
+    const int                                    IC,
+    NCollection_Sequence<ChFi3d_CliffCandidate>& theOut) const;
 
   //! initialisation of a contour with the first edge
   //! (the following are found by propagation).

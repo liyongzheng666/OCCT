@@ -25,12 +25,21 @@
 #include <ChFi3d.hxx>
 #include <ChFi3d_Builder.hxx>
 #include <ChFi3d_Builder_0.hxx>
+#include <ChFi3d_CliffEdgeFinder.hxx>
 #include <ChFiDS_ChamfSpine.hxx>
 #include <ChFiDS_CommonPoint.hxx>
 #include <ChFiDS_ElSpine.hxx>
 #include <ChFiDS_ErrorStatus.hxx>
 #include <ChFiDS_FaceInterference.hxx>
+#include <ChFiDS_FilSpine.hxx>
 #include <ChFiDS_SurfData.hxx>
+#include <ChFiKPart_ComputeData_Fcts.hxx>
+#include <ElSLib.hxx>
+#include <Extrema_ExtPC.hxx>
+#include <Geom2d_Line.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <Geom_Line.hxx>
+#include <IntAna_QuadQuadGeo.hxx>
 #include <NCollection_Sequence.hxx>
 #include <NCollection_HSequence.hxx>
 #include <NCollection_List.hxx>
@@ -3073,6 +3082,377 @@ void ChFi3d_Builder::PerformSetOfSurfOnElSpine(const occ::handle<ChFiDS_ElSpine>
 
 //=================================================================================================
 
+static void fillCliffCommonPoint(const TopoDS_Face&   theFace,
+                                 const gp_Pnt&        theP3d,
+                                 const gp_Dir&        theLineDir,
+                                 const gp_Dir&        theVecTransl,
+                                 const TopoDS_Vertex& theVtxSpine,
+                                 const double         theTol3d,
+                                 ChFiDS_CommonPoint&  theCP)
+{
+  theCP.Reset();
+  theCP.SetPoint(theP3d);
+  theCP.SetTolerance(theTol3d);
+
+  const double aMatchTol = std::max(10.0 * theTol3d, 1.e-4);
+
+  // 1. Check if theP3d matches an existing vertex of theFace.
+  TopoDS_Vertex aMatchedVtx;
+  double        aBestVtxDist = RealLast();
+  for (TopExp_Explorer aExV(theFace, TopAbs_VERTEX); aExV.More(); aExV.Next())
+  {
+    const TopoDS_Vertex& aV  = TopoDS::Vertex(aExV.Current());
+    const double         aD  = theP3d.Distance(BRep_Tool::Pnt(aV));
+    const double         aTv = std::max(aMatchTol, BRep_Tool::Tolerance(aV));
+    if (aD <= aTv && aD < aBestVtxDist)
+    {
+      aBestVtxDist = aD;
+      aMatchedVtx  = aV;
+    }
+  }
+
+  if (!aMatchedVtx.IsNull())
+  {
+    // Prefer an incident non-collinear edge of theFace (preferring one touching theVtxSpine).
+    TopoDS_Edge aBestEdge;
+    bool        aBestTouchesSpine = false;
+    for (TopExp_Explorer aExE(theFace, TopAbs_EDGE); aExE.More(); aExE.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aExE.Current());
+      if (BRep_Tool::Degenerated(aE))
+      {
+        continue;
+      }
+      TopoDS_Vertex aVf, aVl;
+      TopExp::Vertices(aE, aVf, aVl);
+      if (!aMatchedVtx.IsSame(aVf) && !aMatchedVtx.IsSame(aVl))
+      {
+        continue;
+      }
+      BRepAdaptor_Curve aBC(aE);
+      const double      aParV = BRep_Tool::Parameter(aMatchedVtx, aE);
+      gp_Pnt            aP;
+      gp_Vec            aTg;
+      aBC.D1(aParV, aP, aTg);
+      if (aTg.SquareMagnitude() > Precision::SquareConfusion()
+          && std::abs(gp_Dir(aTg).Dot(theLineDir)) > 0.99)
+      {
+        continue; // Skip collinear cliff edge itself; pick transverse boundary edge.
+      }
+      const bool aTouchesSpine =
+        !theVtxSpine.IsNull() && (theVtxSpine.IsSame(aVf) || theVtxSpine.IsSame(aVl));
+      if (aBestEdge.IsNull() || (aTouchesSpine && !aBestTouchesSpine))
+      {
+        aBestEdge         = aE;
+        aBestTouchesSpine = aTouchesSpine;
+      }
+    }
+
+    theCP.SetVertex(aMatchedVtx);
+    theCP.SetPoint(BRep_Tool::Pnt(aMatchedVtx));
+    if (!aBestEdge.IsNull())
+    {
+      const TopoDS_Edge aEFwd = TopoDS::Edge(aBestEdge.Oriented(TopAbs_FORWARD));
+      BRepAdaptor_Curve aBC(aEFwd);
+      const double      aParV = BRep_Tool::Parameter(aMatchedVtx, aEFwd);
+      gp_Pnt            aP;
+      gp_Vec            aTg;
+      aBC.D1(aParV, aP, aTg);
+      const TopAbs_Orientation aTrans =
+        (aTg.Dot(gp_Vec(theVecTransl)) >= 0.0) ? TopAbs_FORWARD : TopAbs_REVERSED;
+      theCP.SetArc(std::max(theTol3d, BRep_Tool::Tolerance(aMatchedVtx)), aEFwd, aParV, aTrans);
+    }
+    return;
+  }
+
+  // 2. Otherwise check if theP3d lies in the interior of a non-collinear boundary edge of theFace.
+  TopoDS_Edge aBestEdge;
+  double      aBestDist   = RealLast();
+  double      aBestParam  = 0.0;
+  bool        aBestSpine  = false;
+  for (TopExp_Explorer aExE(theFace, TopAbs_EDGE); aExE.More(); aExE.Next())
+  {
+    const TopoDS_Edge& aE = TopoDS::Edge(aExE.Current());
+    if (BRep_Tool::Degenerated(aE))
+    {
+      continue;
+    }
+    const TopoDS_Edge aEFwd = TopoDS::Edge(aE.Oriented(TopAbs_FORWARD));
+    BRepAdaptor_Curve aBC(aEFwd);
+    Extrema_ExtPC     aExt(theP3d, aBC);
+    if (!aExt.IsDone() || aExt.NbExt() == 0)
+    {
+      continue;
+    }
+    int    aIdx   = 0;
+    double aMinSq = RealLast();
+    for (int k = 1; k <= aExt.NbExt(); ++k)
+    {
+      if (aExt.SquareDistance(k) < aMinSq)
+      {
+        aMinSq = aExt.SquareDistance(k);
+        aIdx   = k;
+      }
+    }
+    if (aIdx == 0)
+    {
+      continue;
+    }
+    const double aD  = std::sqrt(aMinSq);
+    const double aTe = std::max(aMatchTol, BRep_Tool::Tolerance(aEFwd));
+    if (aD > aTe)
+    {
+      continue;
+    }
+    const double aPar = aExt.Point(aIdx).Parameter();
+    if (aPar <= aBC.FirstParameter() + Precision::PConfusion()
+        || aPar >= aBC.LastParameter() - Precision::PConfusion())
+    {
+      continue;
+    }
+    gp_Pnt aP;
+    gp_Vec aTg;
+    aBC.D1(aPar, aP, aTg);
+    if (aTg.SquareMagnitude() > Precision::SquareConfusion()
+        && std::abs(gp_Dir(aTg).Dot(theLineDir)) > 0.99)
+    {
+      continue;
+    }
+    TopoDS_Vertex aVf, aVl;
+    TopExp::Vertices(aEFwd, aVf, aVl);
+    const bool aTouchesSpine =
+      !theVtxSpine.IsNull() && (theVtxSpine.IsSame(aVf) || theVtxSpine.IsSame(aVl));
+    if (aBestEdge.IsNull() || (aTouchesSpine && !aBestSpine)
+        || (aTouchesSpine == aBestSpine && aD < aBestDist))
+    {
+      aBestEdge  = aEFwd;
+      aBestDist  = aD;
+      aBestParam = aPar;
+      aBestSpine = aTouchesSpine;
+    }
+  }
+
+  if (!aBestEdge.IsNull())
+  {
+    BRepAdaptor_Curve aBC(aBestEdge);
+    gp_Pnt            aP;
+    gp_Vec            aTg;
+    aBC.D1(aBestParam, aP, aTg);
+    const TopAbs_Orientation aTrans =
+      (aTg.Dot(gp_Vec(theVecTransl)) >= 0.0) ? TopAbs_FORWARD : TopAbs_REVERSED;
+    theCP.SetArc(std::max(theTol3d, aBestDist), aBestEdge, aBestParam, aTrans);
+  }
+}
+
+//=================================================================================================
+
+static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDStr,
+                                  const occ::handle<ChFiDS_SurfData>&     theData,
+                                  const occ::handle<BRepAdaptor_Surface>& theHS1,
+                                  const occ::handle<BRepAdaptor_Surface>& theHS2,
+                                  const TopAbs_Orientation                theOr1,
+                                  const TopAbs_Orientation                theOr2,
+                                  const occ::handle<ChFiDS_Spine>&        theSpine,
+                                  const int                               theIEdge,
+                                  const double                            theRadius,
+                                  const ChFi3d_CliffPlan&                 thePlan,
+                                  const double                            theTol3d)
+{
+  const TopoDS_Face aF1  = theHS1->Face();
+  const TopoDS_Face aF2  = theHS2->Face();
+  const gp_Pln      aPl1 = theHS1->Plane();
+  const gp_Pln      aPl2 = theHS2->Plane();
+  const gp_Ax3      aPos1 = aPl1.Position();
+  const gp_Ax3      aPos2 = aPl2.Position();
+
+  gp_Dir aD1 = aPos1.XDirection().Crossed(aPos1.YDirection());
+  if (theOr1 == TopAbs_REVERSED)
+  {
+    aD1.Reverse();
+  }
+  gp_Dir aD2 = aPos2.XDirection().Crossed(aPos2.YDirection());
+  if (theOr2 == TopAbs_REVERSED)
+  {
+    aD2.Reverse();
+  }
+
+  const double aFirstPar = theSpine->FirstParameter(theIEdge);
+  const double aLastPar  = theSpine->LastParameter(theIEdge);
+  const double aSpineLen = aLastPar - aFirstPar;
+
+  gp_Pnt aPStart;
+  gp_Vec aVStart;
+  theSpine->D1(aFirstPar, aPStart, aVStart);
+  const gp_Dir aAxisCyl(aVStart);
+
+  gp_Dir aVecTransl1 = aAxisCyl.Crossed(aD1);
+  if (aVecTransl1.Dot(aD2) < 0.0)
+  {
+    aVecTransl1.Reverse();
+  }
+  gp_Dir aVecTransl2 = aAxisCyl.Crossed(aD2);
+  if (aVecTransl2.Dot(aD1) < 0.0)
+  {
+    aVecTransl2.Reverse();
+  }
+
+  gp_Pnt aP1, aP2, aCenter;
+  if (thePlan.CliffSide == 1)
+  {
+    aP1 = thePlan.CliffRefPoint;
+    double aU, aV;
+    ElSLib::PlaneParameters(aPos2, aP1, aU, aV);
+    const gp_Pnt aQ     = ElSLib::PlaneValue(aU, aV, aPos2);
+    const double aDPerp = gp_Vec(aQ, aP1).Dot(gp_Vec(aD2));
+    if (aDPerp <= theTol3d || aDPerp >= 2.0 * theRadius - theTol3d)
+    {
+      return false;
+    }
+    const double aDeltaS = std::sqrt(2.0 * aDPerp * theRadius - aDPerp * aDPerp);
+    aP2                  = aQ.Translated(aDeltaS * gp_Vec(aVecTransl2));
+    aCenter              = aP2.Translated(theRadius * gp_Vec(aD2));
+  }
+  else
+  {
+    aP2 = thePlan.CliffRefPoint;
+    double aU, aV;
+    ElSLib::PlaneParameters(aPos1, aP2, aU, aV);
+    const gp_Pnt aQ     = ElSLib::PlaneValue(aU, aV, aPos1);
+    const double aDPerp = gp_Vec(aQ, aP2).Dot(gp_Vec(aD1));
+    if (aDPerp <= theTol3d || aDPerp >= 2.0 * theRadius - theTol3d)
+    {
+      return false;
+    }
+    const double aDeltaS = std::sqrt(2.0 * aDPerp * theRadius - aDPerp * aDPerp);
+    aP1                  = aQ.Translated(aDeltaS * gp_Vec(aVecTransl1));
+    aCenter              = aP1.Translated(theRadius * gp_Vec(aD1));
+  }
+
+  const gp_Vec aVto1(aCenter, aP1);
+  const gp_Vec aVto2(aCenter, aP2);
+  const double aAng = aVto1.Angle(aVto2);
+  if (aAng <= Precision::Angular() || aAng >= M_PI - Precision::Angular())
+  {
+    return false;
+  }
+
+  const gp_Dir aXDir(aVto1);
+  gp_Ax3       aCylAx3(aCenter, aAxisCyl, aXDir);
+  if (aCylAx3.YDirection().Dot(gp_Dir(aVto2)) < 0.0)
+  {
+    aCylAx3.YReverse();
+  }
+
+  occ::handle<Geom_CylindricalSurface> aCyl = new Geom_CylindricalSurface(aCylAx3, theRadius);
+  theData->ChangeSurf(ChFiKPart_IndexSurfaceInDS(aCyl, theDStr));
+
+  // Determine fillet orientation from the tangent side (exact match with ChFiKPart_MakeFillet).
+  gp_Pnt aPtTan;
+  gp_Vec aDerU, aDerV;
+  const double aUTan = (thePlan.CliffSide == 1) ? aAng : 0.0;
+  ElSLib::CylinderD1(aUTan, 0.0, aCylAx3, theRadius, aPtTan, aDerU, aDerV);
+  const gp_Dir aNorCylTan(aDerU.Crossed(aDerV));
+
+  const gp_Ax3& aPosTan  = (thePlan.CliffSide == 1) ? aPos2 : aPos1;
+  const TopoDS_Face& aFTan = (thePlan.CliffSide == 1) ? aF2 : aF1;
+  gp_Dir aNorFaceTan = aPosTan.XDirection().Crossed(aPosTan.YDirection());
+  if (aFTan.Orientation() == TopAbs_REVERSED)
+  {
+    aNorFaceTan.Reverse();
+  }
+  theData->ChangeOrientation() =
+    (aNorCylTan.Dot(aNorFaceTan) <= 0.0) ? TopAbs_REVERSED : TopAbs_FORWARD;
+
+  // Build FaceInterference on S1 (u = 0 on cylinder) and S2 (u = aAng on cylinder).
+  // Use the tangent side's exact FilPlnPln transition and derive the other side via the
+  // ChFi3d_FilDS invariant: trafil1 == Reverse(trafil2).
+  double aU, aV;
+  ElSLib::PlaneParameters(aPos1, aP1, aU, aV);
+  occ::handle<Geom2d_Line> aGLin2dPln1 = new Geom2d_Line(
+    gp_Lin2d(gp_Pnt2d(aU, aV),
+             gp_Dir2d(aAxisCyl.Dot(aPos1.XDirection()), aAxisCyl.Dot(aPos1.YDirection()))));
+  occ::handle<Geom_Line>   aGLinPln1  = new Geom_Line(gp_Lin(aP1, aAxisCyl));
+  occ::handle<Geom2d_Line> aGLin2dCyl1 = new Geom2d_Line(gp_Lin2d(gp_Pnt2d(0.0, 0.0), gp::DY2d()));
+
+  ElSLib::PlaneParameters(aPos2, aP2, aU, aV);
+  occ::handle<Geom2d_Line> aGLin2dPln2 = new Geom2d_Line(
+    gp_Lin2d(gp_Pnt2d(aU, aV),
+             gp_Dir2d(aAxisCyl.Dot(aPos2.XDirection()), aAxisCyl.Dot(aPos2.YDirection()))));
+  occ::handle<Geom_Line>   aGLinPln2  = new Geom_Line(gp_Lin(aP2, aAxisCyl));
+  occ::handle<Geom2d_Line> aGLin2dCyl2 = new Geom2d_Line(gp_Lin2d(gp_Pnt2d(aAng, 0.0), gp::DY2d()));
+
+  TopAbs_Orientation aTrans1 = TopAbs_FORWARD;
+  TopAbs_Orientation aTrans2 = TopAbs_FORWARD;
+  if (thePlan.CliffSide == 1)
+  {
+    // S2 is tangent: identical formula to ChFiKPart_ComputeData_FilPlnPln.cxx:149-168
+    const gp_Dir aNorPl2 = aPos2.XDirection().Crossed(aPos2.YDirection());
+    aTrans2              = (aNorCylTan.Dot(aNorPl2) <= 0.0) ? TopAbs_FORWARD : TopAbs_REVERSED;
+    // Derive aTrans1 from trafil1 == Reverse(trafil2):
+    // trafil2 = Compose(Reverse(aTrans2), Compose(aF2.Ori, DataOri))
+    // trafil1 = Reverse(trafil2) = Compose(Reverse(aTrans1), Compose(aF1.Ori, DataOri))
+    // => aTrans1 = Reverse(Compose(Reverse(trafil2), Reverse(Compose(aF1.Ori, DataOri))))
+    const TopAbs_Orientation aBase1 = TopAbs::Compose(aF1.Orientation(), theData->Orientation());
+    const TopAbs_Orientation aBase2 = TopAbs::Compose(aF2.Orientation(), theData->Orientation());
+    const TopAbs_Orientation aTrafil2 = TopAbs::Compose(TopAbs::Reverse(aTrans2), aBase2);
+    const TopAbs_Orientation aTrafil1 = TopAbs::Reverse(aTrafil2);
+    aTrans1 = TopAbs::Reverse(TopAbs::Compose(aTrafil1, aBase1));
+  }
+  else
+  {
+    // S1 is tangent: identical formula to ChFiKPart_ComputeData_FilPlnPln.cxx:131-139
+    const gp_Dir aNorPl1 = aPos1.XDirection().Crossed(aPos1.YDirection());
+    aTrans1              = (aNorCylTan.Dot(aNorPl1) <= 0.0) ? TopAbs_REVERSED : TopAbs_FORWARD;
+    const TopAbs_Orientation aBase1 = TopAbs::Compose(aF1.Orientation(), theData->Orientation());
+    const TopAbs_Orientation aBase2 = TopAbs::Compose(aF2.Orientation(), theData->Orientation());
+    const TopAbs_Orientation aTrafil1 = TopAbs::Compose(TopAbs::Reverse(aTrans1), aBase1);
+    const TopAbs_Orientation aTrafil2 = TopAbs::Reverse(aTrafil1);
+    aTrans2 = TopAbs::Reverse(TopAbs::Compose(aTrafil2, aBase2));
+  }
+
+  const double aU1First = 0.0;
+  const double aU1Last  = aSpineLen;
+  const double aU2First = 0.0;
+  const double aU2Last  = aSpineLen;
+
+  theData->ChangeInterferenceOnS1().SetInterference(ChFiKPart_IndexCurveInDS(aGLinPln1, theDStr),
+                                                    aTrans1,
+                                                    aGLin2dPln1,
+                                                    aGLin2dCyl1);
+  theData->ChangeInterferenceOnS1().SetFirstParameter(aU1First);
+  theData->ChangeInterferenceOnS1().SetLastParameter(aU1Last);
+
+  theData->ChangeInterferenceOnS2().SetInterference(ChFiKPart_IndexCurveInDS(aGLinPln2, theDStr),
+                                                    aTrans2,
+                                                    aGLin2dPln2,
+                                                    aGLin2dCyl2);
+  theData->ChangeInterferenceOnS2().SetFirstParameter(aU2First);
+  theData->ChangeInterferenceOnS2().SetLastParameter(aU2Last);
+
+  theData->ChangeIndexOfS1(theDStr.AddShape(aF1));
+  theData->ChangeIndexOfS2(theDStr.AddShape(aF2));
+  theData->SetCliff1(thePlan.IsClamped && thePlan.CliffSide == 1);
+  theData->SetCliff2(thePlan.IsClamped && thePlan.CliffSide == 2);
+  theData->FirstSpineParam(aFirstPar);
+  theData->LastSpineParam(aLastPar);
+
+  const TopoDS_Vertex aVFirst  = theSpine->FirstVertex();
+  const TopoDS_Vertex aVLast   = theSpine->LastVertex();
+  const gp_Pnt        aP1First = aP1.Translated(aU1First * gp_Vec(aAxisCyl));
+  const gp_Pnt        aP1Last  = aP1.Translated(aU1Last * gp_Vec(aAxisCyl));
+  const gp_Pnt        aP2First = aP2.Translated(aU2First * gp_Vec(aAxisCyl));
+  const gp_Pnt        aP2Last  = aP2.Translated(aU2Last * gp_Vec(aAxisCyl));
+
+  fillCliffCommonPoint(aF1, aP1First, aAxisCyl, aVecTransl1, aVFirst, theTol3d, theData->ChangeVertexFirstOnS1());
+  fillCliffCommonPoint(aF1, aP1Last, aAxisCyl, aVecTransl1, aVLast, theTol3d, theData->ChangeVertexLastOnS1());
+  fillCliffCommonPoint(aF2, aP2First, aAxisCyl, aVecTransl2, aVFirst, theTol3d, theData->ChangeVertexFirstOnS2());
+  fillCliffCommonPoint(aF2, aP2Last, aAxisCyl, aVecTransl2, aVLast, theTol3d, theData->ChangeVertexLastOnS2());
+
+  return true;
+}
+
+//=================================================================================================
+
 void ChFi3d_Builder::PerformSetOfKPart(occ::handle<ChFiDS_Stripe>& Stripe, const bool Simul)
 {
   TopOpeBRepDS_DataStructure&      DStr  = myDS->ChangeDS();
@@ -3139,16 +3519,66 @@ void ChFi3d_Builder::PerformSetOfKPart(occ::handle<ChFiDS_Stripe>& Stripe, const
       occ::handle<ChFiDS_SurfData>                       SD = new ChFiDS_SurfData();
       NCollection_Sequence<occ::handle<ChFiDS_SurfData>> LSD;
 
-      if (!ChFiKPart_ComputeData::Compute(DStr, SD, HS1, HS2, Or1, Or2, Spine, iedge))
+      bool                         aHandledByCliff = false;
+      occ::handle<ChFiDS_FilSpine> aFilSpine       = occ::down_cast<ChFiDS_FilSpine>(Spine);
+      if (!aFilSpine.IsNull() && aFilSpine->IsConstant(iedge)
+          && (myOverflowMode != ChFi3d_OverflowNone || !Spine->CliffEdges().IsEmpty()))
       {
+        const ChFi3d_OverflowMode aEffMode =
+          (myOverflowMode == ChFi3d_OverflowNone) ? ChFi3d_OverflowCliffExplicit : myOverflowMode;
+        ChFi3d_CliffPlan aCliffPlan;
+        if (ChFi3d_CliffEdgeFinder::BuildPlan(Spine,
+                                              iedge,
+                                              HS1,
+                                              HS2,
+                                              Or1,
+                                              Or2,
+                                              aFilSpine->Radius(iedge),
+                                              aEffMode,
+                                              myEFMap,
+                                              tolapp3d,
+                                              aCliffPlan,
+                                              cliffSelectPolicy())
+            && aCliffPlan.IsActive)
+        {
+          if (aCliffPlan.IsRadiusTooLarge)
+          {
+            Spine->SetErrorStatus(ChFiDS_RadiusTooLarge);
+            throw Standard_Failure("PerformSetOfKPart : Cliff fillet radius exceeds support face");
+          }
+          if (ChFi3d_MakeCliffKPart(DStr,
+                                    SD,
+                                    HS1,
+                                    HS2,
+                                    Or1,
+                                    Or2,
+                                    Spine,
+                                    iedge,
+                                    aFilSpine->Radius(iedge),
+                                    aCliffPlan,
+                                    tolapp3d))
+          {
+            cliffPlans().Bind(SD->Surf(), aCliffPlan);
+            LSD.Append(SD);
+            iedgelastkpart  = iedge;
+            aHandledByCliff = true;
+          }
+        }
       }
-      else if (!SplitKPart(SD, LSD, Spine, iedge, HS1, It1, HS2, It2, intf, intl))
+
+      if (!aHandledByCliff)
       {
-        LSD.Clear();
-      }
-      else
-      {
-        iedgelastkpart = iedge;
+        if (!ChFiKPart_ComputeData::Compute(DStr, SD, HS1, HS2, Or1, Or2, Spine, iedge))
+        {
+        }
+        else if (!SplitKPart(SD, LSD, Spine, iedge, HS1, It1, HS2, It2, intf, intl))
+        {
+          LSD.Clear();
+        }
+        else
+        {
+          iedgelastkpart = iedge;
+        }
       }
       if (Spine->IsPeriodic())
       { // debug provisory for SD that arrive in disorder.
