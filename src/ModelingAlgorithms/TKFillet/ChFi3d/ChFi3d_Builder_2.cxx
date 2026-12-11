@@ -3451,11 +3451,15 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
     && thePlan.Spans.Last().Kind == ChFi3d_SpanNotchOverhang;
 
   const bool aFirstCustomEnd =
-    !aFirstOverhang && thePlan.EndChainFirst.IsValid
-    && (thePlan.EndChainFirst.IsSlanted || thePlan.EndChainFirst.Segments.Length() >= 2);
+    !aFirstOverhang
+    && ((thePlan.EndChainFirst.IsValid
+         && (thePlan.EndChainFirst.IsSlanted || thePlan.EndChainFirst.Segments.Length() >= 2))
+        || thePlan.HasOppSideChainFirst);
   const bool aLastCustomEnd =
-    !aLastOverhang && thePlan.EndChainLast.IsValid
-    && (thePlan.EndChainLast.IsSlanted || thePlan.EndChainLast.Segments.Length() >= 2);
+    !aLastOverhang
+    && ((thePlan.EndChainLast.IsValid
+         && (thePlan.EndChainLast.IsSlanted || thePlan.EndChainLast.Segments.Length() >= 2))
+        || thePlan.HasOppSideChainLast);
 
   auto setCustomCliffCP = [&](const ChFi3d_EndBoundaryChain& theCh,
                               const gp_Pnt&                  thePt,

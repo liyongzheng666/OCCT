@@ -977,7 +977,13 @@ void ChFi3d_Builder::PerformFilletOnVertex(const int Index)
         {
           return;
         }
-        if (nba > 3)
+        bool aForceOneCorner = false;
+        if (cliffPlans().IsBound(Fd->Surf()))
+        {
+          const ChFi3d_CliffPlan& aCP = cliffPlans().Find(Fd->Surf());
+          aForceOneCorner = isfirst ? aCP.HasOppSideChainFirst : aCP.HasOppSideChainLast;
+        }
+        if (nba > 3 && !aForceOneCorner)
         {
 #ifdef OCCT_DEBUG // perf
           ChFi3d_InitChron(cl_performatend);

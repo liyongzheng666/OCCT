@@ -3921,3 +3921,133 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffV25_CurvedEndWallsAndCreases)
       .Shape());
   runExpectRefuse("V25_G1_GrazingArc_TangentHoriz", aSG1, 45.0);
 }
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffV31_BaseSideEndWallChains)
+{
+  auto unify = [](const TopoDS_Shape& theS) -> TopoDS_Shape {
+    ShapeUpgrade_UnifySameDomain aU(theS, true, true, false);
+    aU.Build();
+    return aU.Shape();
+  };
+
+  auto findSpine = [](const TopoDS_Shape& theS) -> TopoDS_Edge {
+    for (TopExp_Explorer aExp(theS, TopAbs_EDGE); aExp.More(); aExp.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(aExp.Current());
+      TopoDS_Vertex      aV1, aV2;
+      TopExp::Vertices(aE, aV1, aV2);
+      const gp_Pnt aP1 = BRep_Tool::Pnt(aV1);
+      const gp_Pnt aP2 = BRep_Tool::Pnt(aV2);
+      if (std::abs(aP1.Y()) < 1e-3 && std::abs(aP2.Y()) < 1e-3 && std::abs(aP1.Z()) < 1e-3
+          && std::abs(aP2.Z()) < 1e-3 && std::abs(aP1.Distance(aP2) - 28.31) < 0.2)
+      {
+        return aE;
+      }
+    }
+    return TopoDS_Edge();
+  };
+
+  auto makeBase = [&](const std::vector<TopoDS_Edge>& theLeftEdges) -> TopoDS_Shape {
+    BRepBuilderAPI_MakeWire aMW;
+    aMW.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, 10.0, 0.0), gp_Pnt(0.0, 0.0, 0.0)).Edge());
+    for (const auto& aE : theLeftEdges)
+    {
+      aMW.Add(aE);
+    }
+    TopoDS_Vertex aVa, aVb;
+    TopExp::Vertices(theLeftEdges.back(), aVa, aVb);
+    const gp_Pnt aPFrontLeft = BRep_Tool::Pnt(aVb);
+    aMW.Add(BRepBuilderAPI_MakeEdge(aPFrontLeft, gp_Pnt(42.0, -21.5, 0.0)).Edge());
+    aMW.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(42.0, -21.5, 0.0), gp_Pnt(42.0, 10.0, 0.0)).Edge());
+    aMW.Add(BRepBuilderAPI_MakeEdge(gp_Pnt(42.0, 10.0, 0.0), gp_Pnt(0.0, 10.0, 0.0)).Edge());
+    TopoDS_Shape aPrism =
+      BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aMW.Wire()).Face(), gp_Vec(0.0, 0.0, -18.0))
+        .Shape();
+    GProp_GProps aProps;
+    BRepGProp::VolumeProperties(aPrism, aProps);
+    if (aProps.Mass() < 0.0)
+    {
+      aPrism.Reverse();
+    }
+    const TopoDS_Shape aRim =
+      BRepPrimAPI_MakeBox(gp_Pnt(0.0, 0.0, 0.0), gp_Pnt(28.31, 10.0, 7.0)).Shape();
+    return unify(BRepAlgoAPI_Fuse(aPrism, aRim).Shape());
+  };
+
+  // V31_01: 2-arc outward flare (user photo exact geometry, R=20, H=7, F=11, dVol=958.15)
+  {
+    const TopoDS_Edge aE1 =
+      BRepBuilderAPI_MakeEdge(
+        GC_MakeArcOfCircle(gp_Pnt(0.0, 0.0, 0.0), gp_Pnt(-0.75, -2.8, 0.0), gp_Pnt(-1.8, -5.7, 0.0))
+          .Value())
+        .Edge();
+    const TopoDS_Edge aE2 =
+      BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(gp_Pnt(-1.8, -5.7, 0.0),
+                                                 gp_Pnt(-5.8, -14.0, 0.0),
+                                                 gp_Pnt(-11.8, -21.5, 0.0))
+                                .Value())
+        .Edge();
+    const TopoDS_Shape aBase = makeBase({aE1, aE2});
+    const TopoDS_Edge  aSp   = findSpine(aBase);
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(20.0, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces;
+    TopExp::MapShapes(aFil.Shape(), TopAbs_FACE, aFaces);
+    EXPECT_EQ(aFaces.Extent(), 11);
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 958.15, 0.5);
+  }
+
+  // V31_02: Single 25-deg planar outward flare (R=20, H=7, F=10, dVol=976.50)
+  {
+    const TopoDS_Edge  aE1   = BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, 0.0, 0.0), gp_Pnt(-10.0, -21.5, 0.0)).Edge();
+    const TopoDS_Shape aBase = makeBase({aE1});
+    const TopoDS_Edge  aSp   = findSpine(aBase);
+    ASSERT_FALSE(aSp.IsNull());
+
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(20.0, aSp);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone());
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid());
+    EXPECT_TRUE(checkBopValid(aFil.Shape()));
+
+    NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher> aFaces;
+    TopExp::MapShapes(aFil.Shape(), TopAbs_FACE, aFaces);
+    EXPECT_EQ(aFaces.Extent(), 10);
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), 976.50, 0.5);
+  }
+
+  // V31_G1: Grazing 3-deg flare -> clean refusal (Red Line 1, no legacy OnSame sliver)
+  {
+    const TopoDS_Edge aE1 =
+      BRepBuilderAPI_MakeEdge(gp_Pnt(0.0, 0.0, 0.0), gp_Pnt(-38.0, -2.0, 0.0)).Edge();
+    const TopoDS_Edge aE2 =
+      BRepBuilderAPI_MakeEdge(gp_Pnt(-38.0, -2.0, 0.0), gp_Pnt(-38.0, -21.5, 0.0)).Edge();
+    const TopoDS_Shape aBase = makeBase({aE1, aE2});
+    const TopoDS_Edge  aSp   = findSpine(aBase);
+    ASSERT_FALSE(aSp.IsNull());
+
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(20.0, aSp);
+    aFil.Build();
+    EXPECT_FALSE(aFil.IsDone());
+  }
+}

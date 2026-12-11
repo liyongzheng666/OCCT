@@ -168,6 +168,10 @@ struct ChFi3d_CliffPlan
   NCollection_Sequence<ChFi3d_RiserTransition> Risers;
   ChFi3d_EndBoundaryChain                      EndChainFirst;
   ChFi3d_EndBoundaryChain                      EndChainLast;
+  bool                                         HasOppSideChainFirst = false; //!< V3-1: base side-wall chain extends upward at VFirst.
+  bool                                         HasOppSideChainLast  = false; //!< V3-1: base side-wall chain extends upward at VLast.
+  ChFi3d_EndBoundaryChain                      OppChainFirst;                //!< V3-1: clipped outer-wire chain on OppFace at VFirst.
+  ChFi3d_EndBoundaryChain                      OppChainLast;                 //!< V3-1: clipped outer-wire chain on OppFace at VLast.
 };
 
 #endif // _ChFi3d_CliffData_HeaderFile
