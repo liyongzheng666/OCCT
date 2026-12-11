@@ -382,8 +382,83 @@ double estimateSideReach(const ChFi3d_CliffPlan&        theCandPlan,
 
   if (!aAnyExplicit && thePolicy == ChFi3d_CliffSelectMidpoint)
   {
-    const double aUMid       = 0.5 * theSpineLen;
-    const double aMidTol     = std::max(10.0 * aTol, 1.e-3);
+    const double aUMid   = 0.5 * theSpineLen;
+    const double aMidTol = std::max(10.0 * aTol, 1.e-3);
+
+    // V3-2 Step 0 mirror: Rolling-Ball-First free segment check (identical to Stage 2).
+    {
+      std::vector<double> aBreaks = {0.0, theSpineLen};
+      for (int idx : aEligible)
+      {
+        const ChFi3d_CliffCandidate& aC = theCandPlan.Candidates.Value(idx);
+        if (aC.DistMin < theDFree - aTol)
+        {
+          aBreaks.push_back(std::max(0.0, std::min(theSpineLen, aC.UFirst - theFirstPar)));
+          aBreaks.push_back(std::max(0.0, std::min(theSpineLen, aC.ULast - theFirstPar)));
+        }
+      }
+      std::sort(aBreaks.begin(), aBreaks.end());
+      std::vector<double> aUniqBreaks;
+      for (double aB : aBreaks)
+      {
+        if (aUniqBreaks.empty() || aB - aUniqBreaks.back() > aMidTol)
+        {
+          aUniqBreaks.push_back(aB);
+        }
+      }
+
+      TopoDS_Face aFsFreeFwd = theFs;
+      aFsFreeFwd.Orientation(TopAbs_FORWARD);
+      BRepTopAdaptor_FClass2d aFreeClass(aFsFreeFwd, std::max(theTol3d, 1.e-5));
+      const double            aDProbe = std::max(aTol, theDFree - aTol);
+
+      for (size_t bi = 0; bi + 1 < aUniqBreaks.size(); ++bi)
+      {
+        const double aT0 = aUniqBreaks[bi];
+        const double aT1 = aUniqBreaks[bi + 1];
+        if (aT1 - aT0 <= aMidTol)
+        {
+          continue;
+        }
+        const double aTMid            = 0.5 * (aT0 + aT1);
+        bool         aCoveredByNarrow = false;
+        for (int idx : aEligible)
+        {
+          const ChFi3d_CliffCandidate& aC = theCandPlan.Candidates.Value(idx);
+          if (aC.DistMin < theDFree - aTol && (aC.UFirst - theFirstPar) <= aTMid + aMidTol
+              && (aC.ULast - theFirstPar) >= aTMid - aMidTol)
+          {
+            aCoveredByNarrow = true;
+            break;
+          }
+        }
+        if (aCoveredByNarrow)
+        {
+          continue;
+        }
+        int    aInCount = 0;
+        double aInMinU  = RealLast();
+        double aInMaxU  = RealFirst();
+        for (int p = 1; p <= 7; ++p)
+        {
+          const double aUp   = aT0 + (aT1 - aT0) * (static_cast<double>(p) / 8.0);
+          const gp_Pnt aPPrb = thePv.Translated(aUp * gp_Vec(theAxis) + aDProbe * gp_Vec(theVt));
+          double       aUf = 0.0, aVf = 0.0;
+          ElSLib::PlaneParameters(thePlSup.Position(), aPPrb, aUf, aVf);
+          if (aFreeClass.Perform(gp_Pnt2d(aUf, aVf)) == TopAbs_IN)
+          {
+            ++aInCount;
+            aInMinU = std::min(aInMinU, aUp);
+            aInMaxU = std::max(aInMaxU, aUp);
+          }
+        }
+        if (aInCount >= 2 && (aInMaxU - aInMinU) > aMidTol)
+        {
+          return theDFree;
+        }
+      }
+    }
+
     int          aMidIdx     = 0;
     double       aMidDist    = RealLast();
     bool         aTouchesMid = false;

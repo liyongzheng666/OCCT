@@ -3278,7 +3278,7 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
 
   const double aFirstPar = theSpine->FirstParameter(theIEdge);
   const double aLastPar  = theSpine->LastParameter(theIEdge);
-  const double aSpineLen = aLastPar - aFirstPar;
+  (void)aLastPar;
 
   gp_Pnt aPStart;
   gp_Vec aVStart;
@@ -3480,7 +3480,8 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
   if (aFirstOverhang && thePlan.CliffSide == 1)
   {
     theData->ChangeVertexFirstOnS1().Reset();
-    theData->ChangeVertexFirstOnS1().SetPoint(thePlan.Spans.First().WallLineOrigin);
+    theData->ChangeVertexFirstOnS1().SetPoint(
+      thePlan.Spans.First().WallLineOrigin.Translated(thePlan.Spans.First().V0 * gp_Vec(aAxisCyl)));
     theData->ChangeVertexFirstOnS1().SetTolerance(theTol3d);
   }
   else if (aFirstCustomEnd && thePlan.CliffSide == 1)
@@ -3496,7 +3497,7 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
   {
     theData->ChangeVertexLastOnS1().Reset();
     theData->ChangeVertexLastOnS1().SetPoint(
-      thePlan.Spans.Last().WallLineOrigin.Translated(aSpineLen * gp_Vec(aAxisCyl)));
+      thePlan.Spans.Last().WallLineOrigin.Translated(thePlan.Spans.Last().V1 * gp_Vec(aAxisCyl)));
     theData->ChangeVertexLastOnS1().SetTolerance(theTol3d);
   }
   else if (aLastCustomEnd && thePlan.CliffSide == 1)
@@ -3511,7 +3512,8 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
   if (aFirstOverhang && thePlan.CliffSide == 2)
   {
     theData->ChangeVertexFirstOnS2().Reset();
-    theData->ChangeVertexFirstOnS2().SetPoint(thePlan.Spans.First().WallLineOrigin);
+    theData->ChangeVertexFirstOnS2().SetPoint(
+      thePlan.Spans.First().WallLineOrigin.Translated(thePlan.Spans.First().V0 * gp_Vec(aAxisCyl)));
     theData->ChangeVertexFirstOnS2().SetTolerance(theTol3d);
   }
   else if (aFirstCustomEnd && thePlan.CliffSide == 2)
@@ -3527,7 +3529,7 @@ static bool ChFi3d_MakeCliffKPart(TopOpeBRepDS_DataStructure&             theDSt
   {
     theData->ChangeVertexLastOnS2().Reset();
     theData->ChangeVertexLastOnS2().SetPoint(
-      thePlan.Spans.Last().WallLineOrigin.Translated(aSpineLen * gp_Vec(aAxisCyl)));
+      thePlan.Spans.Last().WallLineOrigin.Translated(thePlan.Spans.Last().V1 * gp_Vec(aAxisCyl)));
     theData->ChangeVertexLastOnS2().SetTolerance(theTol3d);
   }
   else if (aLastCustomEnd && thePlan.CliffSide == 2)

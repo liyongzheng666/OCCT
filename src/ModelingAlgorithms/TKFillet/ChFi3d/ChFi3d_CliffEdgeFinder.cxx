@@ -1665,14 +1665,107 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
       continue;
     }
 
-    // Spine-midpoint seeding (aligned 47/48 with SolidWorks 2026):
-    //  1) Strictly inside an in-band cliff segment -> clamp to that segment (smallest DistMin if nested).
-    //  2) Strictly outside all in-band cliff segments -> unclamped free rolling ball d_free (G2_10/11, G4_01).
+    // Spine-midpoint seeding with V3-2 Rolling-Ball-First priority (aligned with SolidWorks 2026):
+    //  0) V3-2: If the unclamped free rolling-ball contact line (u, d_free) has a genuine interior
+    //     segment on the support face (outside all narrower in-band cliff edges), preserve the G1
+    //     free rolling ball d_free and let Stage 3 ov_notch trim any narrower low steps.
+    //  1) Otherwise, strictly inside an in-band cliff segment -> clamp to that segment (smallest DistMin if nested).
+    //  2) Strictly outside all in-band cliff segments -> unclamped free rolling ball d_free if inside face.
     //  3) Midpoint sits directly on a step discontinuity -> fall through to LengthAndDist fallback below.
     if (!aAnyExplicit && thePolicy == ChFi3d_CliffSelectMidpoint)
     {
-      const double aUMid       = 0.5 * aSpineLen;
-      const double aMidTol     = std::max(10.0 * aTol, 1.e-3);
+      const double aUMid   = 0.5 * aSpineLen;
+      const double aMidTol = std::max(10.0 * aTol, 1.e-3);
+
+      // Step 0 (V3-2): Scan elementary spine sub-intervals partitioned by narrower cliff endpoints
+      // for any non-degenerate interior free rolling-ball contact segment at d = d_free.
+      {
+        std::vector<double> aBreaks = {0.0, aSpineLen};
+        for (int idx : aEligible)
+        {
+          const ChFi3d_CliffCandidate& aC = thePlan.Candidates.Value(idx);
+          if (aC.DistMin < aDFree - aTol)
+          {
+            const double aU0 = std::max(0.0, std::min(aSpineLen, aC.UFirst - aFirstPar));
+            const double aU1 = std::max(0.0, std::min(aSpineLen, aC.ULast - aFirstPar));
+            aBreaks.push_back(aU0);
+            aBreaks.push_back(aU1);
+          }
+        }
+        std::sort(aBreaks.begin(), aBreaks.end());
+        std::vector<double> aUniqBreaks;
+        for (double aB : aBreaks)
+        {
+          if (aUniqBreaks.empty() || aB - aUniqBreaks.back() > aMidTol)
+          {
+            aUniqBreaks.push_back(aB);
+          }
+        }
+
+        TopoDS_Face aFsFreeFwd = (s == 0) ? theHS1->Face() : theHS2->Face();
+        aFsFreeFwd.Orientation(TopAbs_FORWARD);
+        const gp_Pln&           aPlFree = (s == 0) ? aPl1 : aPl2;
+        const gp_Dir&           aVtFree = (s == 0) ? aVecTransl1 : aVecTransl2;
+        BRepTopAdaptor_FClass2d aFreeClass(aFsFreeFwd, std::max(theTol3d, 1.e-5));
+        const double            aDProbe = std::max(aTol, aDFree - aTol);
+
+        bool aHasFreeSeg = false;
+        for (size_t bi = 0; bi + 1 < aUniqBreaks.size() && !aHasFreeSeg; ++bi)
+        {
+          const double aT0 = aUniqBreaks[bi];
+          const double aT1 = aUniqBreaks[bi + 1];
+          if (aT1 - aT0 <= aMidTol)
+          {
+            continue;
+          }
+          const double aTMid = 0.5 * (aT0 + aT1);
+          bool         aCoveredByNarrow = false;
+          for (int idx : aEligible)
+          {
+            const ChFi3d_CliffCandidate& aC = thePlan.Candidates.Value(idx);
+            if (aC.DistMin < aDFree - aTol && (aC.UFirst - aFirstPar) <= aTMid + aMidTol
+                && (aC.ULast - aFirstPar) >= aTMid - aMidTol)
+            {
+              aCoveredByNarrow = true;
+              break;
+            }
+          }
+          if (aCoveredByNarrow)
+          {
+            continue;
+          }
+
+          int    aInCount = 0;
+          double aInMinU  = RealLast();
+          double aInMaxU  = RealFirst();
+          for (int p = 1; p <= 7; ++p)
+          {
+            const double aUp   = aT0 + (aT1 - aT0) * (static_cast<double>(p) / 8.0);
+            const gp_Pnt aPPrb = aPv.Translated(aUp * gp_Vec(aAxis) + aDProbe * gp_Vec(aVtFree));
+            double       aUf = 0.0, aVf = 0.0;
+            ElSLib::PlaneParameters(aPlFree.Position(), aPPrb, aUf, aVf);
+            if (aFreeClass.Perform(gp_Pnt2d(aUf, aVf)) == TopAbs_IN)
+            {
+              ++aInCount;
+              aInMinU = std::min(aInMinU, aUp);
+              aInMaxU = std::max(aInMaxU, aUp);
+            }
+          }
+          if (aInCount >= 2 && (aInMaxU - aInMinU) > aMidTol)
+          {
+            aHasFreeSeg = true;
+          }
+        }
+
+        if (aHasFreeSeg)
+        {
+          aIsClamped[s] = false;
+          aGovDist[s]   = aDFree;
+          aGovIdx[s]    = aEligible.front();
+          continue;
+        }
+      }
+
       int          aMidIdx     = 0;
       double       aMidDist    = RealLast();
       bool         aTouchesMid = false;
@@ -3478,8 +3571,19 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
     {
       continue;
     }
-    const double aV0 = std::max(thePlan.CliffUFirst, aC.RawUFirst - aFirstPar);
-    const double aV1 = std::min(thePlan.CliffULast, aC.RawULast - aFirstPar);
+    const double aRawV0 = aC.RawUFirst - aFirstPar;
+    const double aRawV1 = aC.RawULast - aFirstPar;
+    // V3-2 Guardrail G1: Forbid a slanted/curved custom end wall from slicing strictly inside
+    // an unabsorbed overhang low-step span (would collide with the vertical riser/shelf).
+    if (aC.DistMin < aDContact - aSpanTol
+        && ((aFirstNeedsCustom && thePlan.CliffUFirst > aRawV0 + aSpanTol)
+            || (aLastNeedsCustom && thePlan.CliffULast < aRawV1 - aSpanTol)))
+    {
+      thePlan.IsRadiusTooLarge = true;
+      return true;
+    }
+    const double aV0 = std::max(thePlan.CliffUFirst, aRawV0);
+    const double aV1 = std::min(thePlan.CliffULast, aRawV1);
     if (aV1 - aV0 <= aSpanTol)
     {
       continue;
@@ -3691,6 +3795,35 @@ bool ChFi3d_CliffEdgeFinder::BuildPlan(const occ::handle<ChFiDS_Spine>&        t
   {
     thePlan.IsRadiusTooLarge = true;
     return true;
+  }
+
+  // V3-2 Guardrail G2/G3: An overhang extremity span (PerformOverhangEndCorner Flavor 1/2)
+  // must not simultaneously carry a V3-1 base side-wall extension chain, nor a concave/curved/multi-seg
+  // end wall on the overhang extremity itself.
+  if (thePlan.HasOverhang && !thePlan.Spans.IsEmpty())
+  {
+    if (thePlan.Spans.First().Kind == ChFi3d_SpanNotchOverhang)
+    {
+      if (thePlan.HasOppSideChainFirst
+          || (thePlan.EndChainFirst.IsValid
+              && (thePlan.EndChainFirst.HasConcaveSeg || thePlan.EndChainFirst.HasCurvedSeg
+                  || thePlan.EndChainFirst.Segments.Length() != 1)))
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+    }
+    if (thePlan.Spans.Last().Kind == ChFi3d_SpanNotchOverhang)
+    {
+      if (thePlan.HasOppSideChainLast
+          || (thePlan.EndChainLast.IsValid
+              && (thePlan.EndChainLast.HasConcaveSeg || thePlan.EndChainLast.HasCurvedSeg
+                  || thePlan.EndChainLast.Segments.Length() != 1)))
+      {
+        thePlan.IsRadiusTooLarge = true;
+        return true;
+      }
+    }
   }
 
   // Discover transverse step risers between adjacent spans when any span overhangs.

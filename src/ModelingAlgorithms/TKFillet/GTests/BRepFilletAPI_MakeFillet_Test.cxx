@@ -2709,7 +2709,8 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffSlantedEnd_DualEndStrongTaperAndPartial)
     EXPECT_TRUE(checkBopValid(aFillet.Shape()));
   }
 
-  // 3) Partial front-face consumption (stepped front face: H_tall=40 slanted left, H_low=20 right, R=25)
+  // 3) Partial front-face consumption (N8: H_tall=40 slanted left, H_low=20 right, R=25)
+  //    V3-2 Rolling-Ball-First aligns 100% with SolidWorks 2026: d_gov=25 + ov_notch right step (cylE=6)
   {
     TopoDS_Edge        aSpine;
     const TopoDS_Shape aBase = buildSlantedBossOnSlab(
@@ -2729,7 +2730,7 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffSlantedEnd_DualEndStrongTaperAndPartial)
     ASSERT_TRUE(aFillet.IsDone());
     EXPECT_TRUE(BRepCheck_Analyzer(aFillet.Shape()).IsValid());
     EXPECT_TRUE(checkBopValid(aFillet.Shape()));
-    EXPECT_EQ(countCylinderEdges(aFillet.Shape()), 5);
+    EXPECT_EQ(countCylinderEdges(aFillet.Shape()), 6);
   }
 }
 
@@ -4047,6 +4048,103 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffV31_BaseSideEndWallChains)
     BRepFilletAPI_MakeFillet aFil(aBase);
     aFil.SetOverflowMode(ChFi3d_OverflowCliff);
     aFil.Add(20.0, aSp);
+    aFil.Build();
+    EXPECT_FALSE(aFil.IsDone());
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, CliffV32_RollingBallPriorityAndBossOverhang)
+{
+  auto runBossOk = [&](const char*                                    theName,
+                       const std::vector<std::pair<double, double>>&  theXZ,
+                       double                                         theR,
+                       int                                            theExpFaces,
+                       int                                            theExpCylE,
+                       double                                         theExpDVol) {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase =
+      buildSlantedBossOnSlab(theXZ, -30.0, 0.0, -40.0, 80.0, 0.0, 40.0, aSpine);
+    ASSERT_FALSE(aSpine.IsNull()) << theName;
+    GProp_GProps aBaseP, aResP;
+    BRepGProp::VolumeProperties(aBase, aBaseP);
+
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(theR, aSpine);
+    aFil.Build();
+    ASSERT_TRUE(aFil.IsDone()) << theName;
+    EXPECT_TRUE(BRepCheck_Analyzer(aFil.Shape()).IsValid()) << theName;
+    EXPECT_TRUE(checkBopValid(aFil.Shape())) << theName;
+    EXPECT_EQ(countFaces(aFil.Shape()), theExpFaces) << theName;
+    EXPECT_EQ(countCylinderEdges(aFil.Shape()), theExpCylE) << theName;
+    BRepGProp::VolumeProperties(aFil.Shape(), aResP);
+    EXPECT_NEAR(aResP.Mass() - aBaseP.Mass(), theExpDVol, 0.25) << theName;
+  };
+
+  // V32_01: N8 slanted tall left + low right step (SW 2026: dVol=5196.860, F=14, cylE=6)
+  runBossOk("V32_01_N8_Orig_SW",
+            {{0, 0}, {40, 0}, {40, 20}, {18, 20}, {18, 40}, {8, 40}},
+            25.0,
+            14,
+            6,
+            5196.860);
+
+  // V32_04: Tiny tall wall x=2/40 (SW 2026: dVol=5333.186, F=14, cylE=6)
+  runBossOk("V32_04_TinyTall_x2_SW",
+            {{0, 0}, {40, 0}, {40, 20}, {2, 20}, {2, 40}, {0, 40}},
+            25.0,
+            14,
+            6,
+            5333.186);
+
+  // V32_06: Thin 0.020mm lip H_low=24, R=25 (SW 2026: dVol=5215.158, F=14, cylE=6)
+  runBossOk("V32_06_ThinLip_H24_SW",
+            {{0, 0}, {40, 0}, {40, 24}, {18, 24}, {18, 40}, {8, 40}},
+            25.0,
+            14,
+            6,
+            5215.158);
+
+  // V32_07: Center tall tower + dual Flavor 2 overhang ends (SW 2026: dVol=5341.571, F=16, cylE=8)
+  runBossOk("V32_07_MidTallTower_SW",
+            {{0, 0}, {40, 0}, {40, 20}, {26, 20}, {26, 40}, {14, 40}, {14, 20}, {0, 20}},
+            25.0,
+            16,
+            8,
+            5341.571);
+
+  // V32_09: V23_13 slanted shoulder + tall tower + low right step (SW 2026: dVol=15454.363, F=16, cylE=8)
+  runBossOk("V32_09_V23_13_Tower_SW",
+            {{0, 0}, {40, 0}, {40, 34}, {18, 34}, {18, 48}, {12, 48}, {12, 15}, {4, 15}},
+            45.0,
+            16,
+            8,
+            15454.363);
+
+  // V32_10: Slanted tall left + two consecutive low steps R1+R2 (SW 2026: dVol=5147.411, F=16, cylE=8)
+  runBossOk("V32_10_TwoLowSteps_SW",
+            {{0, 0}, {40, 0}, {40, 16}, {28, 16}, {28, 20}, {18, 20}, {18, 40}, {8, 40}},
+            25.0,
+            16,
+            8,
+            5147.411);
+
+  // V32_G1: Ultra-thin degenerate sliver lip H_low=24.95, R=25 -> cleanly refused
+  {
+    TopoDS_Edge        aSpine;
+    const TopoDS_Shape aBase = buildSlantedBossOnSlab(
+      {{0, 0}, {40, 0}, {40, 24.95}, {18, 24.95}, {18, 40}, {8, 40}},
+      -30.0,
+      0.0,
+      -40.0,
+      80.0,
+      0.0,
+      40.0,
+      aSpine);
+    ASSERT_FALSE(aSpine.IsNull());
+    BRepFilletAPI_MakeFillet aFil(aBase);
+    aFil.SetOverflowMode(ChFi3d_OverflowCliff);
+    aFil.Add(25.0, aSpine);
     aFil.Build();
     EXPECT_FALSE(aFil.IsDone());
   }
