@@ -16,6 +16,8 @@ set(OCCT_BlendFunc_FILES
   BlendFunc_ChAsym.hxx
   BlendFunc_ChAsymInv.cxx
   BlendFunc_ChAsymInv.hxx
+  BlendFunc_RefEdgeAngChamf.cxx
+  BlendFunc_RefEdgeAngChamf.hxx
   BlendFunc_ConstRad.cxx
   BlendFunc_ConstRad.hxx
   BlendFunc_ConstRadInv.cxx

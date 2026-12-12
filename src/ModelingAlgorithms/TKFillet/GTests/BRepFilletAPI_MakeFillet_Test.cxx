@@ -29,7 +29,17 @@
 #include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepFilletAPI_MakeChamfer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
+#include <BlendFunc_RefEdgeAngChamf.hxx>
+#include <Geom2dAdaptor_Curve.hxx>
+#include <Geom2d_Line.hxx>
+#include <GeomAdaptor_Curve.hxx>
+#include <GeomAdaptor_Surface.hxx>
+#include <Geom_ConicalSurface.hxx>
+#include <Geom_CylindricalSurface.hxx>
+#include <Geom_Line.hxx>
+#include <Geom_Plane.hxx>
 #include <BRepGProp.hxx>
 #include <ChFi3d_FilletShape.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -4147,5 +4157,391 @@ TEST(BRepFilletAPI_MakeFilletTest, CliffV32_RollingBallPriorityAndBossOverhang)
     aFil.Add(25.0, aSpine);
     aFil.Build();
     EXPECT_FALSE(aFil.IsDone());
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, Chamfer10x10_RefEdgeAngChamf)
+{
+  const double aDeg = M_PI / 180.0;
+
+  // 1) Direct 10x10 Sweep + Analytical vs Finite-Difference Jacobian on Concave Cylinder (R=70) + Plane
+  {
+    const double aR     = 70.0;
+    const double aAngle = 20.0 * aDeg;
+    const gp_Ax3 aCylAx(gp_Pnt(0., 0., 0.), gp_Dir(0., 1., 0.), gp_Dir(-1., 0., 0.));
+    const gp_Ax3 aPlnAx(gp_Pnt(-aR, 0., 0.), gp_Dir(0., 0., 1.), gp_Dir(-1., 0., 0.));
+    occ::handle<GeomAdaptor_Surface> aSurfCyl =
+      new GeomAdaptor_Surface(new Geom_CylindricalSurface(aCylAx, aR));
+    occ::handle<GeomAdaptor_Surface> aSurfPln =
+      new GeomAdaptor_Surface(new Geom_Plane(aPlnAx));
+    occ::handle<GeomAdaptor_Curve> aSpine =
+      new GeomAdaptor_Curve(new Geom_Line(gp_Pnt(-aR, 0., 0.), gp_Dir(0., 1., 0.)));
+
+    // Verify analytical Jacobian against central finite differences on Sweep mode
+    {
+      BlendFunc_RefEdgeAngChamfFunction aFn(
+        aSurfCyl, aSurfPln, aSpine, 20.0, aAngle, 1, 1.0, 1.0, -1.0, 1.0,
+        occ::handle<Adaptor2d_Curve2d>(), 12.5);
+      math_Vector aX0(1, 10);
+      aX0(1) = -78.0; aX0(2) = 12.5; aX0(3) = 20.0;
+      aX0(4) = -0.28; aX0(5) = 12.5; aX0(6) = 8.0; aX0(7) = 12.5;
+      aX0(8) = 8.0;   aX0(9) = 20.0; aX0(10) = 0.0;
+      math_Matrix aJA(1, 10, 1, 10);
+      ASSERT_TRUE(aFn.Derivatives(aX0, aJA));
+      double       aMaxJErr = 0.0;
+      const double aEps     = 1.e-6;
+      math_Vector  aFP(1, 10), aFM(1, 10);
+      for (int j = 1; j <= 10; ++j)
+      {
+        math_Vector aXP(aX0), aXM(aX0);
+        aXP(j) += aEps;
+        aXM(j) -= aEps;
+        ASSERT_TRUE(aFn.Value(aXP, aFP));
+        ASSERT_TRUE(aFn.Value(aXM, aFM));
+        for (int i = 1; i <= 10; ++i)
+        {
+          const double aFD = (aFP(i) - aFM(i)) / (2.0 * aEps);
+          aMaxJErr         = std::max(aMaxJErr, std::abs(aJA(i, j) - aFD));
+        }
+      }
+      EXPECT_LT(aMaxJErr, 1.e-5);
+    }
+
+    // Solve D = 10, 20, 40 mm and verify exact chord length & chord-bevel angle = 20.0000 deg
+    struct ExpectedRow
+    {
+      double D;
+      double DBot;
+      double AngV;
+    };
+    const ExpectedRow aCases[] = {
+      {10.0, 3.7467, 24.0960},
+      {20.0, 7.7626, 28.2132},
+      {40.0, 17.0413, 36.6015},
+    };
+    for (const ExpectedRow& aC : aCases)
+    {
+      const double aU1Init = -aC.D / aR; // z = +R*sin(-u) > 0 since Ax3 YDir = -Z
+      const BlendFunc_RefEdgeAngChamfResult aRes = BlendFunc_RefEdgeAngChamfSolver::SolveSweep(
+        aSurfCyl, aSurfPln, aSpine, 12.5, aC.D, aAngle, 1, aU1Init, 12.5, aC.D * std::tan(aAngle), 12.5);
+      ASSERT_TRUE(aRes.IsDone) << "D=" << aC.D;
+      EXPECT_NEAR(aRes.P1.Distance(aRes.S), aC.D, 1.e-9);
+      const double aDBot = -aR - aRes.P2.X();
+      EXPECT_NEAR(aDBot, aC.DBot, 1.e-3);
+      const gp_Vec aChord(aRes.P1, aRes.S);
+      const gp_Vec aBevel(aRes.P1, aRes.P2);
+      const double aAngSPaPb = aChord.Angle(aBevel) / aDeg;
+      EXPECT_NEAR(aAngSPaPb, 20.0, 1.e-6);
+      const double aAngV = std::atan2(std::abs(aBevel.X()), std::abs(aBevel.Z())) / aDeg;
+      EXPECT_NEAR(aAngV, aC.AngV, 1.e-3);
+    }
+
+    // 2) EndArc Mode (AltEndArc.cpp): P1 slides along slanted edge topEdge(t) = (-t, 15*t) on cylinder,
+    //    spine parameter s is unknown and solved simultaneously!
+    {
+      const gp_Dir2d                   aEdgeDir(-1.0, 15.0);
+      occ::handle<Geom2dAdaptor_Curve> aTopEdge =
+        new Geom2dAdaptor_Curve(new Geom2d_Line(gp_Pnt2d(0.0, 0.0), aEdgeDir));
+      const double aNormFactor = std::hypot(1.0, 15.0);
+      const BlendFunc_RefEdgeAngChamfResult aRes = BlendFunc_RefEdgeAngChamfSolver::SolveEndArc(
+        aSurfCyl, aSurfPln, aSpine, aTopEdge, 20.0, aAngle, 1,
+        0.28 * aNormFactor, 8.0, 4.0, 4.0);
+      ASSERT_TRUE(aRes.IsDone);
+      EXPECT_NEAR(aRes.P1.Distance(aRes.S), 20.0, 1.e-9);
+      EXPECT_NEAR(aRes.SPar, aRes.V1, 1.e-9);
+      EXPECT_NEAR(aRes.S.Y(), aRes.P1.Y(), 1.e-9);
+      EXPECT_NEAR(aRes.S.Y(), aRes.P2.Y(), 1.e-9);
+      EXPECT_NEAR(gp_Vec(aRes.P1, aRes.S).Angle(gp_Vec(aRes.P1, aRes.P2)) / aDeg, 20.0, 1.e-6);
+    }
+  }
+
+  // 3) End-to-end BRepFilletAPI_MakeChamfer (AddDA) on R=70 Arch Block at D=10, 20, 40 mm (10x10 mode)
+  {
+    const double aR = 70.0;
+    const gp_Pnt aP1(-100., 0., 0.), aP2(-aR, 0., 0.), aP3(aR, 0., 0.), aP4(100., 0., 0.),
+      aP5(100., 0., 100.), aP6(-100., 0., 100.);
+    const gp_Pnt aPArcMid(0., 0., aR);
+    BRepBuilderAPI_MakeWire aMW;
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP1, aP2));
+    aMW.Add(BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(aP2, aPArcMid, aP3).Value()));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP3, aP4));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP4, aP5));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP5, aP6));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP6, aP1));
+    const TopoDS_Shape aArch =
+      BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aMW.Wire()), gp_Vec(0., 25., 0.)).Shape();
+
+    TopoDS_Edge aLeftEdge;
+    TopoDS_Face aCylFace;
+    for (TopExp_Explorer anEx(aArch, TopAbs_EDGE); anEx.More(); anEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(anEx.Current());
+      GProp_GProps       aProps;
+      BRepGProp::LinearProperties(aE, aProps);
+      const gp_Pnt aCm = aProps.CentreOfMass();
+      if (std::abs(aCm.X() + aR) < 1.e-3 && std::abs(aCm.Z()) < 1.e-3)
+      {
+        aLeftEdge = aE;
+        break;
+      }
+    }
+    for (TopExp_Explorer anEx(aArch, TopAbs_FACE); anEx.More(); anEx.Next())
+    {
+      const TopoDS_Face& aF = TopoDS::Face(anEx.Current());
+      if (BRepAdaptor_Surface(aF).GetType() == GeomAbs_Cylinder)
+      {
+        aCylFace = aF;
+        break;
+      }
+    }
+    ASSERT_FALSE(aLeftEdge.IsNull());
+    ASSERT_FALSE(aCylFace.IsNull());
+
+    for (const double aD : {10.0, 20.0, 40.0})
+    {
+      BRepFilletAPI_MakeChamfer aCh(aArch);
+      aCh.AddDA(aD, 20.0 * aDeg, aLeftEdge, aCylFace);
+      aCh.Build();
+      ASSERT_TRUE(aCh.IsDone()) << "10x10 AddDA failed at D=" << aD;
+      const TopoDS_Shape aRes = aCh.Shape();
+      EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << "Invalid solid at D=" << aD;
+    }
+  }
+}
+
+TEST(BRepFilletAPI_MakeFilletTest, Chamfer10x10_SwParityB1)
+{
+  const double aDeg = M_PI / 180.0;
+  const double aAng = 20.0 * aDeg;
+
+  auto checkFDJacobian = [](BlendFunc_RefEdgeAngChamfFunction& theFn, const math_Vector& theX0) {
+    math_Matrix aJA(1, 10, 1, 10);
+    ASSERT_TRUE(theFn.Derivatives(theX0, aJA));
+    double       aMaxErr = 0.0;
+    const double aEps    = 1.e-6;
+    math_Vector  aFP(1, 10), aFM(1, 10);
+    for (int j = 1; j <= 10; ++j)
+    {
+      math_Vector aXP(theX0), aXM(theX0);
+      aXP(j) += aEps;
+      aXM(j) -= aEps;
+      ASSERT_TRUE(theFn.Value(aXP, aFP));
+      ASSERT_TRUE(theFn.Value(aXM, aFM));
+      for (int i = 1; i <= 10; ++i)
+      {
+        const double aFD = (aFP(i) - aFM(i)) / (2.0 * aEps);
+        aMaxErr          = std::max(aMaxErr, std::abs(aJA(i, j) - aFD));
+      }
+    }
+    EXPECT_LT(aMaxErr, 1.e-5);
+  };
+
+  // 1) 90-deg Concave Cylinder (R=70) + Horizontal Plane: exact SW 2026 parity (D=10 R1, D=20/40 R2)
+  //    plus EndArc mode analytical Jacobian check for BOTH regimes!
+  {
+    const double aR = 70.0;
+    // Cylinder center (0,0,0), axis (0,1,0), XDir (-1,0,0) => Pu x Pv = radial outward = INTO solid (+1)
+    const gp_Ax3 aCylAx(gp_Pnt(0., 0., 0.), gp_Dir(0., 1., 0.), gp_Dir(-1., 0., 0.));
+    const gp_Ax3 aPlnAx(gp_Pnt(-aR, 0., 0.), gp_Dir(0., 0., 1.), gp_Dir(-1., 0., 0.));
+    occ::handle<GeomAdaptor_Surface> aSurfCyl =
+      new GeomAdaptor_Surface(new Geom_CylindricalSurface(aCylAx, aR));
+    occ::handle<GeomAdaptor_Surface> aSurfPln =
+      new GeomAdaptor_Surface(new Geom_Plane(aPlnAx));
+    occ::handle<GeomAdaptor_Curve> aSpine =
+      new GeomAdaptor_Curve(new Geom_Line(gp_Pnt(-aR, 0., 0.), gp_Dir(0., 1., 0.)));
+
+    // Jacobian checks (Sweep R1 & R2)
+    math_Vector aX0(1, 10);
+    aX0(1) = -75.0; aX0(2) = 12.5; aX0(3) = 20.0;
+    aX0(4) = -0.25; aX0(5) = 12.5; aX0(6) = 5.0; aX0(7) = 12.5;
+    aX0(8) = 7.0;   aX0(9) = 20.0; aX0(10) = 0.0;
+    {
+      BlendFunc_RefEdgeAngChamfFunction aFnR1(
+        aSurfCyl, aSurfPln, aSpine, 10.0, aAng, 1, 1.0, 1.0, 1.0, 1.0,
+        occ::handle<Adaptor2d_Curve2d>(), 12.5, BlendFunc_ChamferRegime::SwRegime1Bevel);
+      checkFDJacobian(aFnR1, aX0);
+      BlendFunc_RefEdgeAngChamfFunction aFnR2(
+        aSurfCyl, aSurfPln, aSpine, 20.0, aAng, 1, 1.0, 1.0, 1.0, 1.0,
+        occ::handle<Adaptor2d_Curve2d>(), 12.5, BlendFunc_ChamferRegime::SwRegime2Offset);
+      checkFDJacobian(aFnR2, aX0);
+    }
+
+    // D=10 <= D_crit (12.343) -> SwRegime1Bevel; SW 2026: P1=(-68.637686, 13.742926), P2=(-73.639702, 0)
+    const BlendFunc_RefEdgeAngChamfResult aR10 = BlendFunc_RefEdgeAngChamfSolver::SolveSweep(
+      aSurfCyl, aSurfPln, aSpine, 12.5, 10.0, aAng, 1, -0.15, 12.5, 3.6, 12.5,
+      1.0, 1.0, 1.e-11, 30, BlendFunc_ChamferRegime::SwAutoB1);
+    ASSERT_TRUE(aR10.IsDone);
+    EXPECT_EQ(aR10.UsedRegime, BlendFunc_ChamferRegime::SwRegime1Bevel);
+    EXPECT_NEAR(aR10.P1.X(), -68.637686, 1.e-4);
+    EXPECT_NEAR(aR10.P1.Z(), 13.742926, 1.e-4);
+    EXPECT_NEAR(aR10.P2.X(), -73.639702, 1.e-4);
+
+    // D=20 > D_crit -> SwRegime2Offset; SW 2026: P1=(-67.615143, 18.116082), P2=(-74.646543, 0)
+    const BlendFunc_RefEdgeAngChamfResult aR20 = BlendFunc_RefEdgeAngChamfSolver::SolveSweep(
+      aSurfCyl, aSurfPln, aSpine, 12.5, 20.0, aAng, 1, -0.25, 12.5, 5.0, 12.5,
+      1.0, 1.0, 1.e-11, 30, BlendFunc_ChamferRegime::SwAutoB1);
+    ASSERT_TRUE(aR20.IsDone);
+    EXPECT_EQ(aR20.UsedRegime, BlendFunc_ChamferRegime::SwRegime2Offset);
+    EXPECT_NEAR(aR20.P1.X(), -67.615143, 1.e-4);
+    EXPECT_NEAR(aR20.P1.Z(), 18.116082, 1.e-4);
+    EXPECT_NEAR(aR20.P2.X(), -74.646543, 1.e-4);
+
+    // D=40 > D_crit -> SwRegime2Offset; SW 2026: P1=(-61.672731, 33.113049), P2=(-74.499614, 0)
+    const BlendFunc_RefEdgeAngChamfResult aR40 = BlendFunc_RefEdgeAngChamfSolver::SolveSweep(
+      aSurfCyl, aSurfPln, aSpine, 12.5, 40.0, aAng, 1, -0.45, 12.5, 5.0, 12.5,
+      1.0, 1.0, 1.e-11, 30, BlendFunc_ChamferRegime::SwAutoB1);
+    ASSERT_TRUE(aR40.IsDone);
+    EXPECT_EQ(aR40.UsedRegime, BlendFunc_ChamferRegime::SwRegime2Offset);
+    EXPECT_NEAR(aR40.P1.X(), -61.672731, 1.e-4);
+    EXPECT_NEAR(aR40.P1.Z(), 33.113049, 1.e-4);
+    EXPECT_NEAR(aR40.P2.X(), -74.499614, 1.e-4);
+
+    // EndArc mode (slanted end-wall topEdge) with SwAutoB1 for both R1 (D=10) and R2 (D=20)
+    const gp_Dir2d                   aEdgeDir(-1.0, 15.0);
+    occ::handle<Geom2dAdaptor_Curve> aTopEdge =
+      new Geom2dAdaptor_Curve(new Geom2d_Line(gp_Pnt2d(0.0, 0.0), aEdgeDir));
+    const double aNF = std::hypot(1.0, 15.0);
+    const BlendFunc_RefEdgeAngChamfResult aEA10 = BlendFunc_RefEdgeAngChamfSolver::SolveEndArc(
+      aSurfCyl, aSurfPln, aSpine, aTopEdge, 10.0, aAng, 1,
+      0.18 * aNF, 3.6, 3.0, 3.0, 1.0, 1.0, 1.e-11, 30, BlendFunc_ChamferRegime::SwAutoB1);
+    ASSERT_TRUE(aEA10.IsDone);
+    EXPECT_EQ(aEA10.UsedRegime, BlendFunc_ChamferRegime::SwRegime1Bevel);
+    EXPECT_NEAR(aEA10.P1.X(), -68.637686, 1.e-4);
+
+    const BlendFunc_RefEdgeAngChamfResult aEA20 = BlendFunc_RefEdgeAngChamfSolver::SolveEndArc(
+      aSurfCyl, aSurfPln, aSpine, aTopEdge, 20.0, aAng, 1,
+      0.26 * aNF, 4.6, 4.0, 4.0, 1.0, 1.0, 1.e-11, 30, BlendFunc_ChamferRegime::SwAutoB1);
+    ASSERT_TRUE(aEA20.IsDone);
+    EXPECT_EQ(aEA20.UsedRegime, BlendFunc_ChamferRegime::SwRegime2Offset);
+    EXPECT_NEAR(aEA20.P1.X(), -67.615143, 1.e-4);
+  }
+
+  // 2) Acute 60-deg Concave Cylinder (Probe 4A): phi+alpha=80 < 90 => NEGATIVE x7 = -3.52654 mm!
+  {
+    const double aR = 70.0;
+    const gp_Ax3 aCylAx(gp_Pnt(0., 0., 0.), gp_Dir(0., 0., 1.), gp_Dir(-1., 0., 0.));
+    // At u=0, P=(-70,0,v), Pu=(0,-70,0), Pv=(0,0,1) => Pu x Pv = (-70,0,0) INTO solid (+1)!
+    const double aS60 = std::sin(60.0 * aDeg);
+    const double aC60 = std::cos(60.0 * aDeg);
+    // 60-deg bottom plane through (-70,0,0), inward normal (+cos60, +sin60, 0)
+    const gp_Ax3 aPln60Ax(gp_Pnt(-aR, 0., 0.), gp_Dir(aC60, aS60, 0.), gp_Dir(-aS60, aC60, 0.));
+    occ::handle<GeomAdaptor_Surface> aSurfCyl =
+      new GeomAdaptor_Surface(new Geom_CylindricalSurface(aCylAx, aR));
+    occ::handle<GeomAdaptor_Surface> aSurfPln =
+      new GeomAdaptor_Surface(new Geom_Plane(aPln60Ax));
+    occ::handle<GeomAdaptor_Curve> aSpine =
+      new GeomAdaptor_Curve(new Geom_Line(gp_Pnt(-aR, 0., 0.), gp_Dir(0., 0., 1.)));
+
+    const BlendFunc_RefEdgeAngChamfResult aRes = BlendFunc_RefEdgeAngChamfSolver::SolveSweep(
+      aSurfCyl, aSurfPln, aSpine, 12.5, 20.0, aAng, 1, -0.25, 12.5, 4.0, 12.5,
+      1.0, 1.0, 1.e-11, 30, BlendFunc_ChamferRegime::SwAutoB1);
+    ASSERT_TRUE(aRes.IsDone);
+    EXPECT_EQ(aRes.UsedRegime, BlendFunc_ChamferRegime::SwRegime2Offset);
+    EXPECT_NEAR(aRes.X7, -3.526540, 1.e-4);
+    EXPECT_NEAR(aRes.X8, 19.083778, 1.e-4);
+    EXPECT_NEAR(aRes.P1.X(), -67.238706, 1.e-4);
+    EXPECT_NEAR(aRes.P1.Y(), 19.466803, 1.e-4);
+    EXPECT_NEAR(aRes.P2.X(), -73.393167, 1.e-4);
+    EXPECT_NEAR(aRes.P2.Y(), 1.959046, 1.e-4);
+  }
+
+  // 3) Probe 6 Concave Cone + Axial Plane (D=6 < D_crit=14.4!): MUST dispatch to SwRegime2Offset!
+  {
+    const double aGamma = std::atan(0.6);
+    const gp_Ax3 aConeAx(gp_Pnt(0., 0., 0.), gp_Dir(0., 0., 1.), gp_Dir(-1., 0., 0.));
+    // Cone R(z) = 40 + 0.6*z, outward normal INTO solid => check sign:
+    // At u=0, P=(-40,0,0), Pu=(0,-40,0), Pv=(-0.6,0,1) => Pu x Pv = (-40, 0, -24) INTO solid (+1)!
+    occ::handle<GeomAdaptor_Surface> aSurfCone =
+      new GeomAdaptor_Surface(new Geom_ConicalSurface(aConeAx, aGamma, 40.0));
+    const gp_Ax3 aPlnY0Ax(gp_Pnt(-40., 0., 0.), gp_Dir(0., 1., 0.), gp_Dir(-1., 0., 0.));
+    occ::handle<GeomAdaptor_Surface> aSurfPln =
+      new GeomAdaptor_Surface(new Geom_Plane(aPlnY0Ax));
+    occ::handle<GeomAdaptor_Curve> aSpine =
+      new GeomAdaptor_Curve(new Geom_Line(gp_Pnt(-40., 0., 0.), gp_Dir(-0.6, 0., 1.)));
+
+    const BlendFunc_ChamferRegime aPicked = BlendFunc_SelectSwRegimeB1(
+      aSurfCone, aSurfPln, aSpine, 50.0, 6.0, aAng, 1, 1.0, 1.0);
+    EXPECT_EQ(aPicked, BlendFunc_ChamferRegime::SwRegime2Offset);
+  }
+
+  // 4) End-to-end BRepFilletAPI_MakeChamfer (AddDA, default SwParity mode) on R=70 Arch Block!
+  {
+    const double aR = 70.0;
+    const gp_Pnt aP1(-100., 0., 0.), aP2(-aR, 0., 0.), aP3(aR, 0., 0.), aP4(100., 0., 0.),
+      aP5(100., 0., 100.), aP6(-100., 0., 100.);
+    const gp_Pnt aPArcMid(0., 0., aR);
+    BRepBuilderAPI_MakeWire aMW;
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP1, aP2));
+    aMW.Add(BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(aP2, aPArcMid, aP3).Value()));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP3, aP4));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP4, aP5));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP5, aP6));
+    aMW.Add(BRepBuilderAPI_MakeEdge(aP6, aP1));
+    const TopoDS_Shape aArch =
+      BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(aMW.Wire()), gp_Vec(0., 25., 0.)).Shape();
+
+    TopoDS_Edge aLeftEdge;
+    TopoDS_Face aCylFace;
+    for (TopExp_Explorer anEx(aArch, TopAbs_EDGE); anEx.More(); anEx.Next())
+    {
+      const TopoDS_Edge& aE = TopoDS::Edge(anEx.Current());
+      GProp_GProps       aProps;
+      BRepGProp::LinearProperties(aE, aProps);
+      const gp_Pnt aCm = aProps.CentreOfMass();
+      if (std::abs(aCm.X() + aR) < 1.e-3 && std::abs(aCm.Z()) < 1.e-3)
+      {
+        aLeftEdge = aE;
+        break;
+      }
+    }
+    for (TopExp_Explorer anEx(aArch, TopAbs_FACE); anEx.More(); anEx.Next())
+    {
+      const TopoDS_Face& aF = TopoDS::Face(anEx.Current());
+      if (BRepAdaptor_Surface(aF).GetType() == GeomAbs_Cylinder)
+      {
+        aCylFace = aF;
+        break;
+      }
+    }
+    ASSERT_FALSE(aLeftEdge.IsNull());
+    ASSERT_FALSE(aCylFace.IsNull());
+
+    struct ArchSwCase
+    {
+      double D;
+      double ExpP2X;
+      double ExpP1Z;
+    };
+    const ArchSwCase aCases[] = {
+      {10.0, -73.639702, 13.742926},
+      {20.0, -74.646543, 18.116082},
+      {40.0, -74.499614, 33.113049},
+    };
+    for (const ArchSwCase& aC : aCases)
+    {
+      BRepFilletAPI_MakeChamfer aCh(aArch);
+      aCh.AddDA(aC.D, aAng, aLeftEdge, aCylFace);
+      aCh.Build();
+      ASSERT_TRUE(aCh.IsDone()) << "SwParity AddDA failed at D=" << aC.D;
+      const TopoDS_Shape aRes = aCh.Shape();
+      EXPECT_TRUE(BRepCheck_Analyzer(aRes).IsValid()) << "Invalid solid at D=" << aC.D;
+
+      bool aFoundP2 = false, aFoundP1 = false;
+      for (TopExp_Explorer anEx(aRes, TopAbs_VERTEX); anEx.More(); anEx.Next())
+      {
+        const gp_Pnt aPt = BRep_Tool::Pnt(TopoDS::Vertex(anEx.Current()));
+        if (std::abs(aPt.Y()) < 1.e-3 && std::abs(aPt.Z()) < 1.e-3
+            && std::abs(aPt.X() - aC.ExpP2X) < 1.e-3)
+        {
+          aFoundP2 = true;
+        }
+        if (std::abs(aPt.Y()) < 1.e-3 && std::abs(aPt.Z() - aC.ExpP1Z) < 1.e-3)
+        {
+          aFoundP1 = true;
+        }
+      }
+      EXPECT_TRUE(aFoundP2) << "Missing SW-exact P2 vertex at D=" << aC.D;
+      EXPECT_TRUE(aFoundP1) << "Missing SW-exact P1 vertex at D=" << aC.D;
+    }
   }
 }

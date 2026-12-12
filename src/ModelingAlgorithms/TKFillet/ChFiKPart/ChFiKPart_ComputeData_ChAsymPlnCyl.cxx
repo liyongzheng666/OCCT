@@ -15,6 +15,7 @@
 // commercial license or contractual agreement.
 
 #include <Adaptor3d_Surface.hxx>
+#include <BlendFunc_RefEdgeAngChamf.hxx>
 #include <ChFiDS_Spine.hxx>
 #include <ChFiDS_SurfData.hxx>
 #include <ChFiKPart_ComputeData.hxx>
@@ -23,6 +24,8 @@
 #include <ElSLib.hxx>
 #include <Geom2d_Circle.hxx>
 #include <Geom2d_Line.hxx>
+#include <GeomAdaptor_Curve.hxx>
+#include <GeomAdaptor_Surface.hxx>
 #include <Geom_Circle.hxx>
 #include <Geom_ConicalSurface.hxx>
 #include <Geom_CylindricalSurface.hxx>
@@ -43,6 +46,10 @@
 #include <IntAna_QuadQuadGeo.hxx>
 #include <Precision.hxx>
 #include <TopOpeBRepDS_DataStructure.hxx>
+
+#include <cstdlib>
+
+// Mode selection is unified in BlendFunc_GetChamferAngleMode().
 
 // pour tester
 //=======================================================================
@@ -439,89 +446,280 @@ bool ChFiKPart_MakeChAsym(TopOpeBRepDS_DataStructure&         DStr,
   double cosA1   = DirSOrC.Dot(VecTranslPln.Normalized());
   double sinA1   = std::sqrt(1. - cosA1 * cosA1);
   double dis1    = 0.;
-  double dis2, ray = Cyl.Radius();
+  double dis2 = 0., ray = Cyl.Radius();
   bool   IsDisOnP = ((plandab && DisOnP) || (!plandab && !DisOnP));
 
-  if (IsDisOnP)
+  double UOnCyl = 0., VOnCyl = 0., UOnPln = 0., VOnPln = 0.;
+  gp_Vec DUOnCyl, DVOnCyl;
+
+  const BlendFunc_ChamferAngleMode aChamfMode = BlendFunc_GetChamferAngleMode();
+  if (aChamfMode == BlendFunc_ChamferAngleMode::SwParity)
   {
-    dis1         = Dis;
-    double sinAl = std::sin(Angle), cosAl = std::cos(Angle);
-    double h       = dis1 * sinAl;
-    double cosAhOC = cosA1 * sinAl + sinA1 * cosAl;
-    double sinAhOC = sinA1 * sinAl - cosA1 * cosAl;
-    if (cosA1 > 0)
-    {
-      sinAhOC = -sinAhOC;
-    }
-    double temp1 = h / ray, temp2 = sinAhOC * sinAhOC + temp1 * cosAhOC;
+    // Strict SolidWorks 2026 / Parasolid B1 dual-regime 10x10 solver (handles BOTH Ref=Cyl and Ref=Pln,
+    // arbitrary dihedral phi including acute negative offsets r_a* < 0, convex and concave cylinders):
+    //   - Regime 1 (Virtual Tangent-Wedge Plane) when D <= R_eff * tan(alpha / 2)
+    //   - Regime 2 (Signed Offset-Surface x7=r1*, x8=r2*) when D > R_eff * tan(alpha / 2)
+    const gp_Vec aUp = VecTranslPln.Normalized();
 
-    dis2 = temp2 + temp1 * (cosAhOC - temp1);
+    double aUSp = 0., aVSp = 0.;
+    gp_Pnt aPSp;
+    gp_Vec aDUSp, aDVSp;
+    ElSLib::Parameters(Cyl, OrSpine, aUSp, aVSp);
+    ElSLib::CylinderD1(aUSp, aVSp, AxCyl, ray, aPSp, aDUSp, aDVSp);
+    const double aNormSignCyl = (aDUSp.Crossed(aDVSp).Dot(tmp) >= 0.0) ? 1.0 : -1.0;
+    const double aNormSignPln = (gp_Vec(NorPln).Dot(gp_Vec(NorF)) >= 0.0) ? 1.0 : -1.0;
 
-    if (dis2 < -1.E-09)
+    // Seed on solid side of cylinder and plane
+    const double aSeedChord = std::min(Dis, 0.25 * ray);
+    const double aSeedAng   = 2.0 * std::asin(0.5 * aSeedChord / ray);
+    gp_Vec       aSeedRad   = VecTranslCyl.Reversed();
+    if ((XDir.Crossed(gp_Dir(VecTranslCyl))).Dot(NorF) < 0.)
     {
-#ifdef OCCT_DEBUG
-      std::cout << "too great angle of chamfer" << std::endl;
-#endif
-      return false;
-    }
-    else if (dis2 < 1.E-09)
-    {
-      dis2 = ray * std::sqrt(2. * temp2);
+      aSeedRad.Rotate(gp_Ax1(OrCyl, XDir), aSeedAng);
     }
     else
     {
-      dis2 = ray * std::sqrt(2. * (temp2 - sinAhOC * std::sqrt(dis2)));
+      aSeedRad.Rotate(gp_Ax1(OrCyl, XDir.Reversed()), aSeedAng);
     }
-  }
-  else
-  {
-    dis2 = Dis;
-  }
+    const gp_Pnt aCylSeed(OrCyl.XYZ().Added(aSeedRad.XYZ()));
+    double       aUCyl0 = 0., aVCyl0 = 0.;
+    ElSLib::Parameters(Cyl, aCylSeed, aUCyl0, aVCyl0);
 
-  // construction of POnCyl
-  double alpha   = (2 * std::asin(dis2 * 0.5 / ray));
-  gp_Vec VecTemp = VecTranslCyl.Reversed();
+    const gp_Pnt aPlnSeed(OrSpine.XYZ() + (std::max(1.e-3, 0.25 * Dis * std::tan(Angle))) * aUp.XYZ());
+    double       aUPln0 = 0., aVPln0 = 0.;
+    ElSLib::Parameters(Pln, aPlnSeed, aUPln0, aVPln0);
 
-  if ((XDir.Crossed(gp_Dir(VecTranslCyl))).Dot(NorF) < 0.)
-  {
-    VecTemp.Rotate(gp_Ax1(OrCyl, XDir), alpha);
-  }
-  else
-  {
-    VecTemp.Rotate(gp_Ax1(OrCyl, XDir.Reversed()), alpha);
-  }
+    occ::handle<GeomAdaptor_Surface> aSurfCyl  = new GeomAdaptor_Surface(new Geom_CylindricalSurface(Cyl));
+    occ::handle<GeomAdaptor_Surface> aSurfPln  = new GeomAdaptor_Surface(new Geom_Plane(Pln));
+    occ::handle<GeomAdaptor_Curve>   aSpineCrv = new GeomAdaptor_Curve(new Geom_Line(OrSpine, XDir));
 
-  POnCyl.SetXYZ(OrCyl.XYZ().Added(VecTemp.XYZ()));
-  double UOnCyl, VOnCyl, UOnPln, VOnPln;
-  gp_Vec DUOnCyl, DVOnCyl;
-  ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
-  ElSLib::CylinderD1(UOnCyl, VOnCyl, AxCyl, Cyl.Radius(), POnCyl, DUOnCyl, DVOnCyl);
-
-  // Construction of the point on the plane
-  if (!IsDisOnP)
-  {
-    gp_Vec Corde(POnCyl, OrSpine);
-    gp_Vec TCyl = DUOnCyl.Crossed(DVOnCyl);
-
-    TCyl = XDir.Crossed(TCyl);
-    TCyl.Normalize();
-    Corde.Normalize();
-    double cosCorTan = TCyl.Dot(Corde);
-    double tgCorTan  = 1. / (cosCorTan * cosCorTan);
-    tgCorTan         = std::sqrt(tgCorTan - 1.);
-
-    double tgAng = tan(Angle);
-    tgAng        = (tgAng + tgCorTan) / (1. - tgAng * tgCorTan);
-
-    double cosA11 = dis2 / (2. * ray);
-    double sinA11 = std::sqrt(1. - cosA11 * cosA11);
-    if (cosA1 > 0)
+    const BlendFunc_RefEdgeAngChamfResult aRes = BlendFunc_RefEdgeAngChamfSolver::SolveSweep(
+      aSurfCyl,
+      aSurfPln,
+      aSpineCrv,
+      0.0,
+      Dis,
+      Angle,
+      IsDisOnP ? 2 : 1,
+      aUCyl0,
+      aVCyl0,
+      aUPln0,
+      aVPln0,
+      aNormSignCyl,
+      aNormSignPln,
+      1.e-11,
+      30,
+      BlendFunc_ChamferRegime::SwAutoB1);
+    if (!aRes.IsDone)
     {
-      sinA11 = -sinA11;
+      return false;
     }
-    dis1 = (sinA1 + cosA1 * tgAng) * cosA11;
-    dis1 -= (cosA1 - sinA1 * tgAng) * sinA11;
-    dis1 = (dis2 * tgAng) / dis1;
+
+    POnCyl = aRes.P1;
+    ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
+    ElSLib::CylinderD1(UOnCyl, VOnCyl, AxCyl, ray, POnCyl, DUOnCyl, DVOnCyl);
+
+    dis1 = gp_Vec(OrSpine, aRes.P2).Dot(aUp);
+    if (dis1 <= Precision::Confusion()
+        || gp_Vec(OrSpine, POnCyl).Dot(gp_Vec(NorF)) <= Precision::Confusion())
+    {
+      return false;
+    }
+  }
+  else
+  {
+    if (IsDisOnP)
+    {
+      dis1         = Dis;
+      double sinAl = std::sin(Angle), cosAl = std::cos(Angle);
+      double h       = dis1 * sinAl;
+      double cosAhOC = cosA1 * sinAl + sinA1 * cosAl;
+      double sinAhOC = sinA1 * sinAl - cosA1 * cosAl;
+      if (cosA1 > 0)
+      {
+        sinAhOC = -sinAhOC;
+      }
+      double temp1 = h / ray, temp2 = sinAhOC * sinAhOC + temp1 * cosAhOC;
+
+      dis2 = temp2 + temp1 * (cosAhOC - temp1);
+
+      if (dis2 < -1.E-09)
+      {
+#ifdef OCCT_DEBUG
+        std::cout << "too great angle of chamfer" << std::endl;
+#endif
+        return false;
+      }
+      else if (dis2 < 1.E-09)
+      {
+        dis2 = ray * std::sqrt(2. * temp2);
+      }
+      else
+      {
+        dis2 = ray * std::sqrt(2. * (temp2 - sinAhOC * std::sqrt(dis2)));
+      }
+    }
+    else
+    {
+      dis2 = Dis;
+    }
+
+    // construction of POnCyl
+    if (dis2 >= 2. * ray - Precision::Confusion())
+    {
+      return false;
+    }
+    double alpha   = (2 * std::asin(dis2 * 0.5 / ray));
+    gp_Vec VecTemp = VecTranslCyl.Reversed();
+
+    if ((XDir.Crossed(gp_Dir(VecTranslCyl))).Dot(NorF) < 0.)
+    {
+      VecTemp.Rotate(gp_Ax1(OrCyl, XDir), alpha);
+    }
+    else
+    {
+      VecTemp.Rotate(gp_Ax1(OrCyl, XDir.Reversed()), alpha);
+    }
+
+    POnCyl.SetXYZ(OrCyl.XYZ().Added(VecTemp.XYZ()));
+    ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
+    ElSLib::CylinderD1(UOnCyl, VOnCyl, AxCyl, Cyl.Radius(), POnCyl, DUOnCyl, DVOnCyl);
+
+    // Construction of the point on the plane
+    if (!IsDisOnP)
+    {
+      if (aChamfMode == BlendFunc_ChamferAngleMode::Chord10x10)
+      {
+        // 10x10 3-layer bi-normal chord-angle method (refEdgeAngChamfFcn)
+        const gp_Vec                     aUp       = VecTranslPln.Normalized();
+        occ::handle<GeomAdaptor_Surface> aSurfCyl  = new GeomAdaptor_Surface(new Geom_CylindricalSurface(Cyl));
+        occ::handle<GeomAdaptor_Surface> aSurfPln  = new GeomAdaptor_Surface(new Geom_Plane(Pln));
+        occ::handle<GeomAdaptor_Curve>   aSpineCrv = new GeomAdaptor_Curve(new Geom_Line(OrSpine, XDir));
+
+        const gp_Pnt aPlnGuess(OrSpine.XYZ() + (Dis * std::tan(Angle)) * aUp.XYZ());
+        double       aUPln0 = 0., aVPln0 = 0.;
+        ElSLib::Parameters(Pln, aPlnGuess, aUPln0, aVPln0);
+
+        const BlendFunc_RefEdgeAngChamfResult aRes = BlendFunc_RefEdgeAngChamfSolver::SolveSweep(
+          aSurfCyl,
+          aSurfPln,
+          aSpineCrv,
+          0.0,
+          Dis,
+          Angle,
+          1,
+          UOnCyl,
+          VOnCyl,
+          aUPln0,
+          aVPln0);
+        if (!aRes.IsDone)
+        {
+          return false;
+        }
+
+        POnCyl = aRes.P1;
+        ElSLib::Parameters(Cyl, POnCyl, UOnCyl, VOnCyl);
+        ElSLib::CylinderD1(UOnCyl, VOnCyl, AxCyl, Cyl.Radius(), POnCyl, DUOnCyl, DVOnCyl);
+
+        dis1 = gp_Vec(OrSpine, aRes.P2).Dot(aUp);
+        if (dis1 <= Precision::Confusion())
+        {
+          return false;
+        }
+
+        const gp_Vec aChord(POnCyl, OrSpine);
+        const gp_Vec aBevelVec(POnCyl, aRes.P2);
+        if (aChord.Dot(aBevelVec) <= 0.)
+        {
+          return false;
+        }
+
+        if (cosA1 < -1.e-12)
+        {
+          const gp_Vec aDBevel = aBevelVec.Normalized();
+          const gp_Vec aRadOut(OrCyl, POnCyl);
+          if (aDBevel.Dot(aRadOut) < -1.e-9 * ray)
+          {
+            return false;
+          }
+        }
+      }
+      else if (aChamfMode == BlendFunc_ChamferAngleMode::SpineTangent)
+      {
+        const gp_Vec aUp     = VecTranslPln.Normalized();
+        gp_Vec       aTSpine = gp_Vec(XDir).Crossed(DirSOrC);
+        if (aTSpine.SquareMagnitude() <= 1.e-24)
+        {
+          return false;
+        }
+        aTSpine.Normalize();
+        const gp_Vec aSpToCyl(OrSpine, POnCyl);
+        if (aTSpine.Dot(aSpToCyl) < 0.)
+        {
+          aTSpine.Reverse();
+        }
+
+        gp_Vec aNt = aUp - aUp.Dot(aTSpine) * aTSpine;
+        if (aNt.SquareMagnitude() <= 1.e-24)
+        {
+          return false;
+        }
+        aNt.Normalize();
+
+        const gp_Vec aDBevel = -std::cos(Angle) * aTSpine + std::sin(Angle) * aNt;
+        const gp_Vec aWPln   = gp_Vec(XDir).Crossed(aUp);
+        const double aDenom  = aDBevel.Dot(aWPln);
+        if (std::abs(aDenom) <= 1.e-12)
+        {
+          return false;
+        }
+        const double aS = -aSpToCyl.Dot(aWPln) / aDenom;
+        if (aS <= Precision::Confusion())
+        {
+          return false;
+        }
+        const gp_Pnt aPPlnCand(POnCyl.XYZ() + aS * aDBevel.XYZ());
+        dis1 = gp_Vec(OrSpine, aPPlnCand).Dot(aUp);
+        if (dis1 <= Precision::Confusion())
+        {
+          return false;
+        }
+
+        if (cosA1 < -1.e-12)
+        {
+          const gp_Vec aRadOut(OrCyl, POnCyl);
+          if (aDBevel.Dot(aRadOut) < -1.e-9 * ray)
+          {
+            return false;
+          }
+        }
+      }
+      else
+      {
+        gp_Vec Corde(POnCyl, OrSpine);
+        gp_Vec TCyl = DUOnCyl.Crossed(DVOnCyl);
+
+        TCyl = XDir.Crossed(TCyl);
+        TCyl.Normalize();
+        Corde.Normalize();
+        double cosCorTan = TCyl.Dot(Corde);
+        double tgCorTan  = 1. / (cosCorTan * cosCorTan);
+        tgCorTan         = std::sqrt(tgCorTan - 1.);
+
+        double tgAng = tan(Angle);
+        tgAng        = (tgAng + tgCorTan) / (1. - tgAng * tgCorTan);
+
+        double cosA11 = dis2 / (2. * ray);
+        double sinA11 = std::sqrt(1. - cosA11 * cosA11);
+        if (cosA1 > 0)
+        {
+          sinA11 = -sinA11;
+        }
+        dis1 = (sinA1 + cosA1 * tgAng) * cosA11;
+        dis1 -= (cosA1 - sinA1 * tgAng) * sinA11;
+        dis1 = (dis2 * tgAng) / dis1;
+      }
+    }
   }
 
   VecTranslPln.Multiply(dis1);
